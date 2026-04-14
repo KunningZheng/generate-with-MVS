@@ -708,6 +708,73 @@ def grid_reprojection_(nimg_shape, ncam_dict, img_shape, depth, cam_dict):
     return count
 
 
+def grid_reprojection_fast(nimg_shape, ncam_dict, img_shape, depth, cam_dict, step=10):
+    '''
+    加速版：将当前视角的各像素投影到邻近视角，看有哪些像素可见。
+    
+    优化点：
+    1. 降采样 (step)：因为最后求的是凸包，只需稀疏网格即可勾勒出边界，大幅减少坐标转换的数据量。
+    2. cv2.remap：使用 C++ 底层的 remap 替代纯 Python 的 bilinear_interpolate。
+    3. 提前过滤：剔除无效深度，避免对无用点进行矩阵乘法。
+    '''
+    height, width = img_shape[0], img_shape[1]
+    
+    # 1. 降采样生成网格坐标
+    h_idx = np.arange(0, height, step)
+    w_idx = np.arange(0, width, step)
+    grid_u, grid_v = np.meshgrid(h_idx, w_idx, indexing='ij') # u是行号, v是列号
+    
+    # 2. 获取深度：使用高速的 cv2.remap
+    scale_x = depth.shape[0] / height
+    scale_y = depth.shape[1] / width
+    
+    # 【修复重点】：保持 2D 形状给 remap 计算，不要提前 ravel()
+    map_x = (grid_v * scale_y).astype(np.float32)
+    map_y = (grid_u * scale_x).astype(np.float32)
+    
+    # 此时 grid_depth_2d 也是一个 2D 矩阵 (高度/step, 宽度/step)
+    grid_depth_2d = cv2.remap(depth, map_x, map_y, interpolation=cv2.INTER_LINEAR)
+    
+    # 【修复重点】：拿到插值结果后，再把所有数据展平，用于后续的 3D 矩阵过滤运算
+    grid_depth = grid_depth_2d.ravel()
+    u_flat = grid_u.ravel()
+    v_flat = grid_v.ravel()
+
+    # 提前剔除深度为 0 的无效点，进一步缩小参与 3D 投影的矩阵规模
+    valid_depth_mask = grid_depth > 0
+    u_valid = u_flat[valid_depth_mask]
+    v_valid = v_flat[valid_depth_mask]
+    depth_valid = grid_depth[valid_depth_mask]
+
+    if len(depth_valid) == 0:
+        return np.zeros((height, width), dtype=np.uint8)
+
+    # 3. 坐标转换：从当前视角投影到新视角
+    homo_pts3D = cam2world(u_valid, v_valid, depth_valid, cam_dict)
+    nx, ny, _ = world2cam(homo_pts3D, ncam_dict)
+    
+    nx = nx.ravel()
+    ny = ny.ravel()
+
+    # 4. 获取重叠区域：判断投影后的坐标是否在新视角图像范围内
+    mask1 = (nx >= 0) & (nx <= nimg_shape[0])
+    mask2 = (ny >= 0) & (ny <= nimg_shape[1])
+    valid_mask = mask1 & mask2
+    
+    # 映射回当前视角原图的有效点坐标
+    u_final = u_valid[valid_mask]
+    v_final = v_valid[valid_mask]
+
+    # 5. 生成结果掩码
+    count = np.zeros((height, width), dtype=np.uint8)
+    count[u_final, v_final] = 1
+
+    # 6. 轮廓检测与内部填充 (对稀疏点集求凸包，填充出完整区域)
+    count = simplify_and_fill_mask(count)
+
+    return count
+
+
 def views_transform(img, nimage_lines, cam_dict, nimg, ndepth, ncam_dict):
     '''
     邻近视角投影到当前视角，用深度突变边界剔除
