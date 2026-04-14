@@ -428,3 +428,268 @@ def lsd_opencv(img):
     filtered_lines = np.array(filtered_lines)
 
     return filtered_lines
+
+
+import numba as nb
+@nb.njit
+def establish_line_correspondences_reverse_numba(lines, nlines, 
+                                                 t_angle=10.0, 
+                                                 t_dist=10.0, 
+                                                 t_overlap=0.3):
+    '''
+    功能和 establish_line_correspondences_reverse 类似，但完全使用 Numba 进行加速。
+    使用 Numba 的 @njit 装饰器，将 Python 代码编译为 C 语言级别的机器码，以实现极快的执行速度。
+    '''
+    N = len(lines)
+    M = len(nlines)
+    
+    # 1. 预计算线段长度和单位向量（全部展开成循环，Numba 极快）
+    len_lines = np.empty(N, dtype=np.float64)
+    unit_lines = np.empty((N, 2), dtype=np.float64)
+    for i in range(N):
+        dx = lines[i, 1, 0] - lines[i, 0, 0]
+        dy = lines[i, 1, 1] - lines[i, 0, 1]
+        l = np.sqrt(dx**2 + dy**2)
+        l = max(l, 1e-6)
+        len_lines[i] = l
+        unit_lines[i, 0] = dx / l
+        unit_lines[i, 1] = dy / l
+        
+    len_nlines = np.empty(M, dtype=np.float64)
+    unit_nlines = np.empty((M, 2), dtype=np.float64)
+    for j in range(M):
+        dx = nlines[j, 1, 0] - nlines[j, 0, 0]
+        dy = nlines[j, 1, 1] - nlines[j, 0, 1]
+        l = np.sqrt(dx**2 + dy**2)
+        l = max(l, 1e-6)
+        len_nlines[j] = l
+        unit_nlines[j, 0] = dx / l
+        unit_nlines[j, 1] = dy / l
+
+    matches = []
+    
+    # 2. 核心匹配逻辑
+    for i in range(N):
+        l_ref_seg = lines[i]
+        u_ref = unit_lines[i]
+        len_ref = len_lines[i]
+        
+        # 替代原本的 scores 列表和排序逻辑，直接追踪最大值
+        best_idx = -1
+        best_score = -9999.0
+        
+        for j in range(M):
+            l_cand_seg = nlines[j]
+            len_cand = len_nlines[j]
+            u_cand = unit_nlines[j]
+            
+            # --- A. Angle Similarity ---
+            # 手动点积
+            dot = u_cand[0] * u_ref[0] + u_cand[1] * u_ref[1]
+            dot = abs(dot)
+            if dot > 1.0: dot = 1.0
+                
+            angle_rad = np.arccos(dot)
+            angle_deg = angle_rad * 180.0 / np.pi
+            
+            d_alpha = 1.0 - angle_deg / t_angle
+            if d_alpha < 0:
+                continue
+                
+            # --- B. Distance Similarity ---
+            vec_p1_x = l_cand_seg[0, 0] - l_ref_seg[0, 0]
+            vec_p1_y = l_cand_seg[0, 1] - l_ref_seg[0, 1]
+            vec_p2_x = l_cand_seg[1, 0] - l_ref_seg[0, 0]
+            vec_p2_y = l_cand_seg[1, 1] - l_ref_seg[0, 1]
+            
+            cross1 = vec_p1_x * u_ref[1] - vec_p1_y * u_ref[0]
+            cross2 = vec_p2_x * u_ref[1] - vec_p2_y * u_ref[0]
+            
+            dist1 = abs(cross1)
+            dist2 = abs(cross2)
+            
+            d1 = 1.0 - dist1 / t_dist
+            d2 = 1.0 - dist2 / t_dist
+            
+            if d1 < 0 or d2 < 0:
+                continue
+                
+            # --- C. Overlap Similarity ---
+            proj_cand_start = vec_p1_x * u_ref[0] + vec_p1_y * u_ref[1]
+            proj_cand_end   = vec_p2_x * u_ref[0] + vec_p2_y * u_ref[1]
+            
+            if proj_cand_start > proj_cand_end:
+                temp = proj_cand_start
+                proj_cand_start = proj_cand_end
+                proj_cand_end = temp
+                
+            inter_start = max(0.0, proj_cand_start)
+            inter_end = min(len_ref, proj_cand_end)
+            
+            length_o = max(0.0, inter_end - inter_start)
+            min_len = min(len_ref, len_cand)
+            
+            if min_len < 1e-6:
+                continue
+                
+            d_o = (length_o / min_len) / t_overlap - 1.0
+            
+            if d_o < 0:
+                continue
+                
+            # --- Final Similarity ---
+            sim = d_alpha + d1 + d2
+            
+            # 记录最大得分
+            if sim > best_score:
+                best_score = sim
+                best_idx = j
+                
+        if best_idx != -1:
+            matches.append((i, best_idx, best_score))
+
+    return matches
+
+
+# 开启 fastmath 和 parallel
+@nb.njit(fastmath=True, parallel=True)
+def establish_line_correspondences_reverse_ultra(lines, nlines, 
+                                         t_angle=10.0, 
+                                         t_dist=10.0, 
+                                         t_overlap=0.3):
+    '''
+    功能和 establish_line_correspondences_reverse 类似，但使用 Numba 的 fastmath 和 parallel 选项进行进一步优化。
+    进一步优化版本，开启 Numba 的 fastmath 和 parallel 选项，利用多线程和更 aggressive 的数学优化。
+    '''
+    N = len(lines)
+    M = len(nlines)
+    
+    # --- 优化点4：预计算倒数，用乘法代替除法 ---
+    inv_t_angle = 1.0 / t_angle
+    inv_t_dist = 1.0 / t_dist
+    inv_t_overlap = 1.0 / t_overlap
+    
+    # --- 优化点3：预计算余弦阈值，用于提前拦截 ---
+    cos_t_angle = np.cos(t_angle * np.pi / 180.0)
+    
+    # 1. 预计算线段长度和单位向量 (预处理也可以并行)
+    len_lines = np.empty(N, dtype=np.float64)
+    unit_lines = np.empty((N, 2), dtype=np.float64)
+    for i in nb.prange(N):
+        dx = lines[i, 1, 0] - lines[i, 0, 0]
+        dy = lines[i, 1, 1] - lines[i, 0, 1]
+        l = np.sqrt(dx**2 + dy**2)
+        l = max(l, 1e-6)
+        len_lines[i] = l
+        unit_lines[i, 0] = dx / l
+        unit_lines[i, 1] = dy / l
+        
+    len_nlines = np.empty(M, dtype=np.float64)
+    unit_nlines = np.empty((M, 2), dtype=np.float64)
+    for j in nb.prange(M):
+        dx = nlines[j, 1, 0] - nlines[j, 0, 0]
+        dy = nlines[j, 1, 1] - nlines[j, 0, 1]
+        l = np.sqrt(dx**2 + dy**2)
+        l = max(l, 1e-6)
+        len_nlines[j] = l
+        unit_nlines[j, 0] = dx / l
+        unit_nlines[j, 1] = dy / l
+
+    # --- 优化点1：使用固定大小数组记录结果，支持完全并行 ---
+    best_indices = np.full(N, -1, dtype=np.int32)
+    best_scores = np.full(N, -9999.0, dtype=np.float64)
+    
+    # 2. 核心匹配逻辑 (使用 prange 进行多线程加速)
+    for i in nb.prange(N):
+        l_ref_seg = lines[i]
+        u_ref = unit_lines[i]
+        len_ref = len_lines[i]
+        
+        best_idx = -1
+        best_score = -9999.0
+        
+        for j in range(M):
+            l_cand_seg = nlines[j]
+            len_cand = len_nlines[j]
+            u_cand = unit_nlines[j]
+            
+            # --- A. Angle Similarity ---
+            dot = u_cand[0] * u_ref[0] + u_cand[1] * u_ref[1]
+            dot = abs(dot)
+            
+            # 【绝杀优化】：只对满足角度阈值的线段计算 arccos！
+            if dot < cos_t_angle:
+                continue
+                
+            if dot > 1.0: dot = 1.0
+                
+            angle_rad = np.arccos(dot)
+            angle_deg = angle_rad * 180.0 / np.pi
+            
+            # 乘法代替除法
+            d_alpha = 1.0 - angle_deg * inv_t_angle
+            if d_alpha < 0:
+                continue
+                
+            # --- B. Distance Similarity ---
+            vec_p1_x = l_cand_seg[0, 0] - l_ref_seg[0, 0]
+            vec_p1_y = l_cand_seg[0, 1] - l_ref_seg[0, 1]
+            vec_p2_x = l_cand_seg[1, 0] - l_ref_seg[0, 0]
+            vec_p2_y = l_cand_seg[1, 1] - l_ref_seg[0, 1]
+            
+            cross1 = vec_p1_x * u_ref[1] - vec_p1_y * u_ref[0]
+            cross2 = vec_p2_x * u_ref[1] - vec_p2_y * u_ref[0]
+            
+            dist1 = abs(cross1)
+            dist2 = abs(cross2)
+            
+            # 乘法代替除法
+            d1 = 1.0 - dist1 * inv_t_dist
+            d2 = 1.0 - dist2 * inv_t_dist
+            
+            if d1 < 0 or d2 < 0:
+                continue
+                
+            # --- C. Overlap Similarity ---
+            proj_cand_start = vec_p1_x * u_ref[0] + vec_p1_y * u_ref[1]
+            proj_cand_end   = vec_p2_x * u_ref[0] + vec_p2_y * u_ref[1]
+            
+            if proj_cand_start > proj_cand_end:
+                temp = proj_cand_start
+                proj_cand_start = proj_cand_end
+                proj_cand_end = temp
+                
+            inter_start = max(0.0, proj_cand_start)
+            inter_end = min(len_ref, proj_cand_end)
+            
+            length_o = max(0.0, inter_end - inter_start)
+            min_len = min(len_ref, len_cand)
+            
+            if min_len < 1e-6:
+                continue
+                
+            # 乘法代替除法
+            d_o = (length_o / min_len) * inv_t_overlap - 1.0
+            
+            if d_o < 0:
+                continue
+                
+            # --- Final Similarity ---
+            sim = d_alpha + d1 + d2
+            
+            if sim > best_score:
+                best_score = sim
+                best_idx = j
+                
+        # 记录到预分配的数组中
+        if best_idx != -1:
+            best_indices[i] = best_idx
+            best_scores[i] = best_score
+
+    # 3. 在并行计算结束后，单线程收集有效结果 (这一步在内存中瞬间完成)
+    matches = []
+    for i in range(N):
+        if best_indices[i] != -1:
+            matches.append((i, best_indices[i], best_scores[i]))
+
+    return matches

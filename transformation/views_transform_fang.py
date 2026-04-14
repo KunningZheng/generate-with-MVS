@@ -813,3 +813,203 @@ def views_transform_reverse(nimg, image_lines, ncam_dict, img, depth, cam_dict):
     line_indices = line_indices[valid]
 
     return nimage_lines, line_indices    
+
+
+
+def interpolate_line_segments_fast(line_segments, num_points=5):
+    """向量化版本的线段插值，消除 for 循环"""
+    total_points = num_points + 2
+    starts = line_segments[:, 0, :]  # (N, 2)
+    ends = line_segments[:, 1, :]    # (N, 2)
+    
+    # 生成 0 到 1 之间的权重，形状为 (total_points, 1)
+    weights = np.linspace(0, 1, total_points).reshape(-1, 1)
+    
+    # 利用广播机制直接计算所有点：(N, 1, 2) * (1, P, 1) + (N, 1, 2) * (1, P, 1)
+    # 结果形状为 (N, total_points, 2)
+    result = starts[:, np.newaxis, :] * (1 - weights) + ends[:, np.newaxis, :] * weights
+    return result
+
+
+from scipy.ndimage import distance_transform_edt
+def get_depth_from_depthmap_fast(depthmap, points, scale=1.0):
+    """
+    向量化深度获取。预先计算深度图的最近邻，然后直接索引。
+    不再需要 search_window 参数和缓慢的 for 循环。
+    """
+    N, P, _ = points.shape
+    H, W = depthmap.shape
+    
+    # --- 步骤 1：预处理深度图 (如果深度图中没有 0，这步极快；如果有 0，用 EDT 一次性填充) ---
+    # 找到深度为 0 的掩码
+    zero_mask = (depthmap == 0)
+    if np.any(zero_mask):
+        # EDT 返回到最近非零像素的距离，以及该非零像素的坐标 (indices)
+        _, indices = distance_transform_edt(zero_mask, return_indices=True)
+        # 使用最近的非零像素值覆盖原来的 0 值
+        filled_depthmap = depthmap[indices[0], indices[1]]
+    else:
+        filled_depthmap = depthmap
+
+    # --- 步骤 2：向量化提取坐标 ---
+    # 展平坐标并缩放
+    pts_flat = (points * scale).reshape(-1, 2)
+    x = np.round(pts_flat[:, 0]).astype(int)
+    y = np.round(pts_flat[:, 1]).astype(int)
+    
+    # 限制坐标在图像范围内 (防止越界)
+    x = np.clip(x, 0, H - 1)
+    y = np.clip(y, 0, W - 1)
+    
+    # --- 步骤 3：直接一维高级索引取值，然后 reshape 回去 ---
+    depths = filled_depthmap[x, y].reshape(N, P)
+    
+    return depths
+
+
+import numba as nb
+@nb.njit
+def point_to_line_segment_distance_numba(pt1, pt2, pt3_array):
+    """Numba 兼容的距离计算"""
+    num_pts = pt3_array.shape[0]
+    distances = np.empty(num_pts)
+    
+    v_x = pt2[0] - pt1[0]
+    v_y = pt2[1] - pt1[1]
+    line_length = np.sqrt(v_x**2 + v_y**2)
+    
+    if line_length == 0:
+        for i in range(num_pts):
+            distances[i] = np.sqrt((pt3_array[i, 0] - pt1[0])**2 + (pt3_array[i, 1] - pt1[1])**2)
+        return distances
+
+    for i in range(num_pts):
+        cross_product = v_x * (pt3_array[i, 1] - pt1[1]) - v_y * (pt3_array[i, 0] - pt1[0])
+        distances[i] = np.abs(cross_product) / line_length
+    return distances
+
+
+# 注意：为了让 Numba 运行，你需要将逻辑改写为纯 numpy 数组操作，避免 itertools
+@nb.njit
+def process_lines_numba(image_pts, valid_pts_mask, line_indices, dist_thredshold=1.0):
+    N, P, _ = image_pts.shape
+    
+    # 预分配一个足够大的数组存放结果
+    final_image_lines = np.zeros((N, 2, 2))
+    final_line_indices = np.zeros(N, dtype=np.int64)
+    valid_count = 0
+    
+    for i in range(N):
+        line_pts = image_pts[i]
+        valid_mask = valid_pts_mask[i]
+        original_idx = line_indices[i]
+        
+        # 统计有效点
+        valid_pts_num = []
+        for j in range(P):
+            if valid_mask[j]:
+                valid_pts_num.append(j)
+                
+        if len(valid_pts_num) < 2:
+            continue
+            
+        best_support = -1
+        best_length = -1.0
+        best_pt1 = np.zeros(2)
+        best_pt2 = np.zeros(2)
+        
+        # 替代 itertools.combinations 的双重循环
+        for m in range(len(valid_pts_num)):
+            for n in range(m + 1, len(valid_pts_num)):
+                p_idx_1 = valid_pts_num[m]
+                p_idx_2 = valid_pts_num[n]
+                
+                pt1 = line_pts[p_idx_1]
+                pt2 = line_pts[p_idx_2]
+                
+                length = np.sqrt((pt2[0]-pt1[0])**2 + (pt2[1]-pt1[1])**2)
+                
+                # 计算距离
+                dists = point_to_line_segment_distance_numba(pt1, pt2, line_pts)
+                support = 0
+                for d in dists:
+                    if d < dist_thredshold:
+                        support += 1
+                        
+                # 更新最佳结果
+                if support > best_support or (support == best_support and length > best_length):
+                    best_support = support
+                    best_length = length
+                    best_pt1 = pt1
+                    best_pt2 = pt2
+                    
+        if best_support >= 0:
+            final_image_lines[valid_count, 0, :] = best_pt1
+            final_image_lines[valid_count, 1, :] = best_pt2
+            final_line_indices[valid_count] = original_idx
+            valid_count += 1
+            
+    return final_image_lines[:valid_count], final_line_indices[:valid_count]
+
+
+def select_from_candidate_lines_reverse_fast(image_pts, valid_pts_mask, line_indices, dist_thredshold=1):
+    """外层包装函数"""
+    return process_lines_numba(image_pts, valid_pts_mask, line_indices, dist_thredshold)
+
+
+def views_transform_reverse_fast(nimg, image_lines, ncam_dict, img, depth, cam_dict):
+    '''
+    当前视角投影到邻近视角，用深度突变边界剔除
+    '''
+    # 如果为当前视角，那就无需投影，直接返回lines
+    if cam_dict['img_name'] == ncam_dict['img_name']:
+        return image_lines
+    
+    # 0: 初始化原始线段的序号索引
+    line_indices = np.arange(len(image_lines))
+
+    ## 1.在线段中插入5个点
+    image_pts = interpolate_line_segments_fast(image_lines, num_points=5)
+    # test:可视化
+    #from visualize.visualize import visualize_point_line_image
+    #visualize_point_line_image(nimg, nimage_lines, nimage_pts)
+
+    ## 2.赋值深度
+    depth_scale = depth.shape[0] / img.shape[0]
+    image_pts_depth = get_depth_from_depthmap_fast(depth, image_pts, scale=depth_scale)
+    # 剔除深度为有效值(不为0)的点数少于2的线段
+    image_pts_depth_ = image_pts_depth > 0
+    valid_line_mask = np.sum(image_pts_depth_, axis=1) > 1
+    image_pts_depth = image_pts_depth[valid_line_mask]
+    image_pts = image_pts[valid_line_mask]
+    # 同步筛选序号 (深度筛选)
+    line_indices = line_indices[valid_line_mask]
+    # 仍有深度为0的点，为了保持每条线段有7个点的条件
+    valid_pts_mask = image_pts_depth > 0
+
+    ## 3.投影
+    # 投影到三维中
+    image_pts_x = image_pts[:, :, 0]  # 行号
+    image_pts_y = image_pts[:, :, 1]  # 列号  
+    homo_pts3D = cam2world(image_pts_x, image_pts_y, image_pts_depth, cam_dict)
+    # test:可视化
+    #viz_points2(homo_pts3D[:3, :].T)
+    # 投影到邻近视角中
+    nimage_pts_x, nimage_pts_y, _= world2cam(homo_pts3D, ncam_dict)
+    nimage_pts = np.hstack((nimage_pts_x, nimage_pts_y)).reshape(-1,7,2)
+    # test:可视化
+    #from visualize.visualize import visualize_point_line_image
+    #image_pts = image_pts.reshape(-1, 2)
+    #image_pts = np.clip(image_pts,[0, 0],[h-1, w-1])
+    #visualize_point_line_image(img, np.array([[]]), image_pts)
+            
+    ## 4.循环不同点的组合，获取组合的support point和线段长度，从候选线段中确定结果
+    nimage_lines, line_indices = select_from_candidate_lines_reverse_fast(nimage_pts, valid_pts_mask, line_indices)
+
+    ## 5.Handle border
+    new_lines, valid = clip_line_to_boundaries(nimage_lines, nimg.shape, min_len=10)
+    nimage_lines = new_lines[valid]         
+    line_indices = line_indices[valid]
+
+    return nimage_lines, line_indices    
+

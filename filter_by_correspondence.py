@@ -5,16 +5,17 @@ from tqdm import tqdm
 from collections import Counter
 import cv2
 from pytlsd import lsd
+import time
 
 from datasets.dataset_reader import (
     load_sparse_model,
     read_depth
 )
 
-from datasets.line3dpp_loader import save_segments_l3dpp
+from datasets.line3dpp_loader import save_segments_l3dpp, parse_line_segments
 from deeplsd.geometry.line_utils import clip_line_to_boundaries
-from transformation.views_transform_fang import views_transform_reverse
-from utils.line_tools import establish_line_correspondences_reverse, lsd_opencv
+from transformation.views_transform_fang import views_transform_reverse_fast
+from utils.line_tools import establish_line_correspondences_reverse_ultra, lsd_opencv
 from utils.visualize import viz_lines2D2
 
 
@@ -28,7 +29,7 @@ def project_and_establish_correspondences(camerasInfo, overlap_images, images_pa
     valid_idx_images_all = {}
 
     # 使用 tqdm 包装外层循环以显示进度条
-    for img_id, nimg_ids in tqdm(overlap_images.items(), desc="Processing Correspondences"):
+    for img_id, nimg_ids in tqdm(overlap_images.items(), desc="Processing images with correspondence filtering"):
         img_id = int(img_id)
         
         cam_dict = camerasInfo[img_id]
@@ -40,36 +41,41 @@ def project_and_establish_correspondences(camerasInfo, overlap_images, images_pa
         if os.path.exists(os.path.join(images_path, cam_dict['img_name']+'.png')):
             img = cv2.imread(os.path.join(images_path, cam_dict['img_name']+'.png'), 0)
             depth = read_depth(os.path.join(depth_path, cam_dict['img_name']+'.png.geometric.bin'))
+        elif os.path.exists(os.path.join(images_path, cam_dict['img_name']+'.jpg')):
+            img = cv2.imread(os.path.join(images_path, cam_dict['img_name']+'.jpg'), 0)
+            depth = read_depth(os.path.join(depth_path, cam_dict['img_name']+'.jpg.geometric.bin'))
         else:
-            img = cv2.imread(os.path.join(images_path, cam_dict['img_name']+'.JPG'), 0)
-            depth = read_depth(os.path.join(depth_path, cam_dict['img_name']+'.JPG.geometric.bin'))
+            img = cv2.imread(os.path.join(images_path, cam_dict['img_name']+'.tif'), 0)
+            depth = read_depth(os.path.join(depth_path, cam_dict['img_name']+'.tif.geometric.bin'))
         
         # 2. 提取当前视角 lines
-        lines = lsd(img)[:, [1, 0, 3, 2]].reshape(-1, 2, 2)
-        lines, valid = clip_line_to_boundaries(lines, img.shape, min_len=0)
-        lines = lines[valid]
+        lines = parse_line_segments(os.path.join(output_path, 'lsd_lines'), img_id+1, width, height).reshape(-1, 2, 2)
         viz_lines2D2(img, lines, os.path.join(output_path, 'visualize'), f"{os.path.splitext(img_name)[0]}")
         
         valid_idx_all_local = []
 
         # 3. 邻近视角循环：寻找匹配
-        for nimg_id in nimg_ids:
+        for nimg_id in tqdm(nimg_ids, leave=False):
             if int(nimg_id) == int(img_id): continue
             
             ncam_dict = camerasInfo[nimg_id]
+            nwidth = int(ncam_dict['width'])
+            nheight = int(ncam_dict['height'])
             # 读取邻近图像
-            if os.path.exists(os.path.join(images_path, cam_dict['img_name']+'.png')):
+            if os.path.exists(os.path.join(images_path, ncam_dict['img_name']+'.png')):
                 nimg = cv2.imread(os.path.join(images_path, ncam_dict['img_name']+'.png'), 0)
+            elif os.path.exists(os.path.join(images_path, ncam_dict['img_name']+'.jpg')):
+                nimg = cv2.imread(os.path.join(images_path, ncam_dict['img_name']+'.jpg'), 0)
             else:
-                nimg = cv2.imread(os.path.join(images_path, ncam_dict['img_name']+'.JPG'), 0)
+                nimg = cv2.imread(os.path.join(images_path, ncam_dict['img_name']+'.tif'), 0)
             
-            nlines = lsd(nimg)[:, [1, 0, 3, 2]].reshape(-1, 2, 2)
-            nlines, valid = clip_line_to_boundaries(nlines, nimg.shape, min_len=0)
-            nlines = nlines[valid]
+            nlines = parse_line_segments(os.path.join(output_path, 'lsd_lines'), nimg_id+1, nwidth, nheight).reshape(-1, 2, 2)
 
-            # 投影与匹配
-            lines_proj, line_indices = views_transform_reverse(nimg, lines, ncam_dict, img, depth, cam_dict)
-            matches = establish_line_correspondences_reverse(
+            # --- 1. 投影阶段 (Projection) ---
+            lines_proj, line_indices = views_transform_reverse_fast(nimg, lines, ncam_dict, img, depth, cam_dict)
+
+            # --- 2. 匹配阶段 (Matching) ---
+            matches = establish_line_correspondences_reverse_ultra(
                 lines_proj, nlines, 
                 t_angle, 
                 t_dist, 
@@ -108,12 +114,14 @@ def project_and_establish_correspondences(camerasInfo, overlap_images, images_pa
 if __name__ == "__main__":
     ####################################### 参数 #######################################
     dataset_path = r"/home/rylynn/Pictures/LinesDetection_Workspace/datasets/"
-    dataset_name = "group611_800z"
+    dataset_name = "Dublin_with_down/block2"
     workspace = os.path.join(dataset_path, dataset_name)
 
     ####################################### 路径 #######################################
     sparse_model_path = os.path.join(workspace, 'sparse')
     output_path = os.path.join(workspace, 'intermediate_results')
+    images_path=os.path.join(workspace, 'images')
+    depth_path=os.path.join(workspace, 'depth_maps')
 
     # 1. 数据准备：读取稀疏模型
     camerasInfo, points_in_images = load_sparse_model(sparse_model_path, image_scale=1)
@@ -133,12 +141,35 @@ if __name__ == "__main__":
         for line in f:
             nonoverlap_ids.append(int(line.strip()))
 
-    # 3. 根据邻近视角，顺序寻找有匹配的线段
-    print("[INFO] Starting processing...")
+    # 3. 提取线段
+    os.makedirs(os.path.join(output_path, 'lsd_lines'), exist_ok=True)
+    for img_id in tqdm(range(len(camerasInfo)), desc="Extracting lines with LSD"):
+        cam_dict = camerasInfo[img_id]
+        img_name = cam_dict['img_name'].split('/')[-1]
+        width = int(cam_dict['width'])
+        height = int(cam_dict['height'])
+        if os.path.exists(os.path.join(output_path, 'lsd_lines', 'L3D++_data', f'segments_L3D++_{img_id+1}_{width}x{height}.bin')):
+            continue
+
+        # 读取图像
+        if os.path.exists(os.path.join(images_path, cam_dict['img_name']+'.png')):
+            img = cv2.imread(os.path.join(images_path, cam_dict['img_name']+'.png'), 0)
+        else:
+            img = cv2.imread(os.path.join(images_path, cam_dict['img_name']+'.JPG'), 0)
+
+        # 提取lines
+        lines = lsd(img)[:, [1, 0, 3, 2]].reshape(-1, 2, 2)
+        lines, valid = clip_line_to_boundaries(lines, img.shape, min_len=0)
+        lines = lines[valid]
+        save_segments_l3dpp(lines.reshape(-1,4)[:,[1,0,3,2]], os.path.join(output_path, 'lsd_lines'), img_id+1, width, height)
+
+
+    # 4. 根据邻近视角，顺序寻找有匹配的线段
+    print("[INFO] Starting filtering with correspondence...")
     project_and_establish_correspondences(
         camerasInfo, near_image_ids,
-        images_path=os.path.join(workspace, 'images'),
-        depth_path=os.path.join(workspace, 'depth_maps'),
+        images_path,
+        depth_path,
         output_path=output_path,
     )
-    print("[INFO] Processing finished.")
+    print("[INFO] filtering finished.")
