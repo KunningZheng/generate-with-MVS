@@ -107,7 +107,7 @@ def process_single_image(args):
     return img_id, final_valid_indices, len(final_valid_indices), len(lines), img_name
 
 
-def project_and_establish_correspondences(camerasInfo, overlap_images, images_path, depth_path, output_path, match_count=4, t_angle=10, t_dist=10, t_overlap=0.3, max_workers=None):
+def project_and_establish_correspondences(camerasInfo, overlap_images, images_path, depth_path, output_path, near_num=20, match_count=4, t_angle=10, t_dist=10, t_overlap=0.3, max_workers=None):
     """
     提取线段、寻找邻近视角匹配并过滤 (多进程并行版)。
     """
@@ -119,6 +119,7 @@ def project_and_establish_correspondences(camerasInfo, overlap_images, images_pa
     # 1. 将数据打包为任务列表
     tasks = []
     for img_id, nimg_ids in overlap_images.items():
+        nimg_ids = nimg_ids[:near_num]  # 只考虑前 near_num 个邻近视角
         tasks.append((
             img_id, nimg_ids, camerasInfo, images_path, depth_path, 
             output_path, match_count, t_angle, t_dist, t_overlap
@@ -252,5 +253,7 @@ if __name__ == "__main__":
         images_path,
         depth_path,        
         output_path=output_path,
+        near_num=20,
+        match_count=4
     )
     print("[INFO] filtering finished.")

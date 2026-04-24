@@ -6,6 +6,7 @@ from collections import Counter
 import cv2
 from pytlsd import lsd
 import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 
 from datasets.dataset_reader import (
     load_sparse_model,
@@ -19,9 +20,18 @@ from utils.line_tools import establish_line_correspondences_reverse_ultra, lsd_o
 from utils.visualize import viz_lines2D2
 
 
-def project_and_establish_correspondences(camerasInfo, overlap_images, images_path, depth_path, output_path, match_count=4, t_angle=10, t_dist=10, t_overlap=0.3):
+def project_and_establish_correspondences(camerasInfo, overlap_images, images_path, depth_path, output_path, near_num=1000, match_count=4, t_angle=10, t_dist=10, t_overlap=0.3):
     """
     提取线段、寻找邻近视角匹配并过滤。
+    - 输入：
+        - camerasInfo: 从稀疏模型加载的相机信息字典。
+        - overlap_images: 每个图像的邻近视角列表字典。
+        - images_path: 存储图像的路径。
+        - depth_path: 存储深度图的路径。
+        - output_path: 输出结果的路径。
+        - near_num: 每个图像考虑的邻近视角数量。
+        - match_count: 线段至少匹配的邻近视角数量阈值。
+        - t_angle, t_dist, t_overlap: 匹配线段的角度、距离和重叠度阈值。
     """
     os.makedirs(os.path.join(output_path, 'matched_lines'), exist_ok=True)
     os.makedirs(os.path.join(output_path, 'visualize'), exist_ok=True)
@@ -30,7 +40,9 @@ def project_and_establish_correspondences(camerasInfo, overlap_images, images_pa
 
     # 使用 tqdm 包装外层循环以显示进度条
     for img_id, nimg_ids in tqdm(overlap_images.items(), desc="Processing images with correspondence filtering"):
+        
         img_id = int(img_id)
+        nimg_ids = nimg_ids[:near_num]  # 只考虑前 near_num 个邻近视角
         
         cam_dict = camerasInfo[img_id]
         img_name = cam_dict['img_name'].split('/')[-1]
@@ -56,7 +68,6 @@ def project_and_establish_correspondences(camerasInfo, overlap_images, images_pa
 
         # 3. 邻近视角循环：寻找匹配
         for nimg_id in tqdm(nimg_ids, leave=False):
-            if int(nimg_id) == int(img_id): continue
             
             ncam_dict = camerasInfo[nimg_id]
             nwidth = int(ncam_dict['width'])
@@ -111,6 +122,47 @@ def project_and_establish_correspondences(camerasInfo, overlap_images, images_pa
     return valid_idx_images_all
 
 
+def extract_lines(img_id, cam_dict, images_path, output_path):
+    """
+    单张图像处理函数，供进程池调用
+    """
+    img_name_raw = cam_dict['img_name']
+    width = int(cam_dict['width'])
+    height = int(cam_dict['height'])
+    
+    # 检查文件是否已存在
+    save_dir = os.path.join(output_path, 'lsd_lines')
+    target_file = os.path.join(save_dir, 'L3D++_data', f'segments_L3D++_{img_id+1}_{width}x{height}.bin')
+    if os.path.exists(target_file):
+        return True
+
+    # 读取图像逻辑
+    img = None
+    for ext in ['.png', '.jpg', '.tif']:
+        full_path = os.path.join(images_path, img_name_raw + ext)
+        if os.path.exists(full_path):
+            img = cv2.imread(full_path, 0)
+            break
+    
+    if img is None:
+        return False # 或者抛出错误
+
+    # 提取并保存线段
+    # 注意：确保 lsd, clip_line_to_boundaries, save_segments_l3dpp 已在全局定义
+    lines = lsd(img)[:, [1, 0, 3, 2]].reshape(-1, 2, 2)
+    lines, valid = clip_line_to_boundaries(lines, img.shape, min_len=0)
+    lines = lines[valid]
+    
+    save_segments_l3dpp(
+        lines.reshape(-1, 4)[:, [1, 0, 3, 2]], 
+        save_dir, 
+        img_id + 1, 
+        width, 
+        height
+    )
+    return True
+
+
 if __name__ == "__main__":
     ####################################### 参数 #######################################
     dataset_path = r"/home/rylynn/Pictures/LinesDetection_Workspace/datasets/"
@@ -142,26 +194,23 @@ if __name__ == "__main__":
             nonoverlap_ids.append(int(line.strip()))
 
     # 3. 提取线段
-    os.makedirs(os.path.join(output_path, 'lsd_lines'), exist_ok=True)
-    for img_id in tqdm(range(len(camerasInfo)), desc="Extracting lines with LSD"):
-        cam_dict = camerasInfo[img_id]
-        img_name = cam_dict['img_name'].split('/')[-1]
-        width = int(cam_dict['width'])
-        height = int(cam_dict['height'])
-        if os.path.exists(os.path.join(output_path, 'lsd_lines', 'L3D++_data', f'segments_L3D++_{img_id+1}_{width}x{height}.bin')):
-            continue
-
-        # 读取图像
-        if os.path.exists(os.path.join(images_path, cam_dict['img_name']+'.png')):
-            img = cv2.imread(os.path.join(images_path, cam_dict['img_name']+'.png'), 0)
-        else:
-            img = cv2.imread(os.path.join(images_path, cam_dict['img_name']+'.JPG'), 0)
-
-        # 提取lines
-        lines = lsd(img)[:, [1, 0, 3, 2]].reshape(-1, 2, 2)
-        lines, valid = clip_line_to_boundaries(lines, img.shape, min_len=0)
-        lines = lines[valid]
-        save_segments_l3dpp(lines.reshape(-1,4)[:,[1,0,3,2]], os.path.join(output_path, 'lsd_lines'), img_id+1, width, height)
+    output_lsd_path = os.path.join(output_path, 'lsd_lines')
+    os.makedirs(output_lsd_path, exist_ok=True)
+    # 设置并行进程数，建议为 CPU 核心数或稍小
+    max_workers = os.cpu_count() 
+    with ProcessPoolExecutor(max_workers=max_workers) as executor:
+        # 创建任务列表
+        futures = [
+            executor.submit(extract_lines, i, camerasInfo[i], images_path, output_path)
+            for i in range(len(camerasInfo))
+        ]
+        
+        # 使用 tqdm 显示进度
+        for future in tqdm(as_completed(futures), total=len(futures), desc="Extracting lines (Parallel)"):
+            try:
+                future.result()
+            except Exception as e:
+                print(f"Task failed: {e}")
 
 
     # 4. 根据邻近视角，顺序寻找有匹配的线段
@@ -171,5 +220,7 @@ if __name__ == "__main__":
         images_path,
         depth_path,
         output_path=output_path,
+        near_num=20,
+        match_count=4
     )
     print("[INFO] filtering finished.")
