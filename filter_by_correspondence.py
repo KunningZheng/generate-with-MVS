@@ -20,7 +20,7 @@ from utils.line_tools import establish_line_correspondences_reverse_ultra, lsd_o
 from utils.visualize import viz_lines2D2
 
 
-def project_and_establish_correspondences(camerasInfo, overlap_images, images_path, depth_path, output_path, near_num=1000, match_count=4, t_angle=10, t_dist=10, t_overlap=0.3):
+def project_and_establish_correspondences(camerasInfo, overlap_images, images_path, depth_path, output_path, line_dir_name, near_num=1000, match_count=4, t_angle=10, t_dist=10, t_overlap=0.3):
     """
     提取线段、寻找邻近视角匹配并过滤。
     - 输入：
@@ -29,6 +29,7 @@ def project_and_establish_correspondences(camerasInfo, overlap_images, images_pa
         - images_path: 存储图像的路径。
         - depth_path: 存储深度图的路径。
         - output_path: 输出结果的路径。
+        - line_dir_name: 存放线段的文件夹名称 (例如 'lsd_lines' 或 'md_lines')。
         - near_num: 每个图像考虑的邻近视角数量。
         - match_count: 线段至少匹配的邻近视角数量阈值。
         - t_angle, t_dist, t_overlap: 匹配线段的角度、距离和重叠度阈值。
@@ -60,8 +61,8 @@ def project_and_establish_correspondences(camerasInfo, overlap_images, images_pa
             img = cv2.imread(os.path.join(images_path, cam_dict['img_name']+'.tif'), 0)
             depth = read_depth(os.path.join(depth_path, cam_dict['img_name']+'.tif.geometric.bin'))
         
-        # 2. 提取当前视角 lines
-        lines = parse_line_segments(os.path.join(output_path, 'lsd_lines'), img_id+1, width, height).reshape(-1, 2, 2)
+        # 2. 提取当前视角 lines (根据 line_dir_name 动态读取文件夹)
+        lines = parse_line_segments(os.path.join(output_path, line_dir_name), img_id+1, width, height).reshape(-1, 2, 2)
         viz_lines2D2(img, lines, os.path.join(output_path, 'visualize'), f"{os.path.splitext(img_name)[0]}")
         
         valid_idx_all_local = []
@@ -80,7 +81,8 @@ def project_and_establish_correspondences(camerasInfo, overlap_images, images_pa
             else:
                 nimg = cv2.imread(os.path.join(images_path, ncam_dict['img_name']+'.tif'), 0)
             
-            nlines = parse_line_segments(os.path.join(output_path, 'lsd_lines'), nimg_id+1, nwidth, nheight).reshape(-1, 2, 2)
+            # 读取邻近视角 lines (根据 line_dir_name 动态读取文件夹)
+            nlines = parse_line_segments(os.path.join(output_path, line_dir_name), int(nimg_id)+1, nwidth, nheight).reshape(-1, 2, 2)
 
             # --- 1. 投影阶段 (Projection) ---
             lines_proj, line_indices = views_transform_reverse_fast(nimg, lines, ncam_dict, img, depth, cam_dict)
@@ -107,7 +109,7 @@ def project_and_establish_correspondences(camerasInfo, overlap_images, images_pa
         # 筛选至少匹配 match_count 次的线段
         final_valid_indices = [idx for idx, count in index_counts_counter.items() if count >= match_count]
         
-        # 打印当前图像的统计信息（如果你觉得 tqdm 刷新时 print 会干扰排版，也可以把这行注释掉）
+        # 打印当前图像的统计信息
         tqdm.write(f"Image {img_name}: Total matched lines from neighbors: {len(final_valid_indices)} / {len(lines)}")
         
         # 5. 可视化与保存匹配后的线段
@@ -164,6 +166,13 @@ def extract_lines(img_id, cam_dict, images_path, output_path):
 
 
 if __name__ == "__main__":
+    ####################################### 运行模式配置 #######################################
+    # 选择模式: 
+    # "lsd" = 使用 LSD 提取线段，并进行匹配
+    # "md"  = 跳过提取步骤，直接从 md_lines 文件夹读取线段并匹配
+    LINE_MODE = "md"  
+    ##########################################################################################
+
     ####################################### 参数 #######################################
     dataset_path = r"/home/rylynn/Pictures/LinesDetection_Workspace/datasets/"
     dataset_name = "Dublin_with_down/block2"
@@ -193,33 +202,49 @@ if __name__ == "__main__":
         for line in f:
             nonoverlap_ids.append(int(line.strip()))
 
-    # 3. 提取线段
-    output_lsd_path = os.path.join(output_path, 'lsd_lines')
-    os.makedirs(output_lsd_path, exist_ok=True)
-    # 设置并行进程数，建议为 CPU 核心数或稍小
-    max_workers = os.cpu_count() 
-    with ProcessPoolExecutor(max_workers=max_workers) as executor:
-        # 创建任务列表
-        futures = [
-            executor.submit(extract_lines, i, camerasInfo[i], images_path, output_path)
-            for i in range(len(camerasInfo))
-        ]
+    # 3. 提取线段阶段：根据 LINE_MODE 决定是否运行提取任务
+    if LINE_MODE == "lsd":
+        print("[INFO] Mode: LSD. Starting line extraction...")
+        output_lsd_path = os.path.join(output_path, 'lsd_lines')
+        os.makedirs(output_lsd_path, exist_ok=True)
+        # 设置并行进程数，建议为 CPU 核心数或稍小
+        max_workers = os.cpu_count() 
+        with ProcessPoolExecutor(max_workers=max_workers) as executor:
+            # 创建任务列表
+            futures = [
+                executor.submit(extract_lines, i, camerasInfo[i], images_path, output_path)
+                for i in range(len(camerasInfo))
+            ]
+            
+            # 使用 tqdm 显示进度
+            for future in tqdm(as_completed(futures), total=len(futures), desc="Extracting lines (Parallel)"):
+                try:
+                    future.result()
+                except Exception as e:
+                    print(f"Task failed: {e}")
+        # 设置后续读取的文件夹
+        line_dir_name = 'lsd_lines'
+
+    elif LINE_MODE == "md":
+        print("[INFO] Mode: MD. Skipping extraction, reading existing lines from 'md_lines'...")
+        # 确保该文件夹存在以防报错
+        if not os.path.exists(os.path.join(output_path, 'md_lines')):
+            print(f"[WARNING] Directory '{os.path.join(output_path, 'md_lines')}' does not exist!")
+        # 设置后续读取的文件夹
+        line_dir_name = 'md_lines'
         
-        # 使用 tqdm 显示进度
-        for future in tqdm(as_completed(futures), total=len(futures), desc="Extracting lines (Parallel)"):
-            try:
-                future.result()
-            except Exception as e:
-                print(f"Task failed: {e}")
+    else:
+        raise ValueError("Unsupported LINE_MODE. Please choose 'lsd' or 'md'.")
 
 
     # 4. 根据邻近视角，顺序寻找有匹配的线段
-    print("[INFO] Starting filtering with correspondence...")
+    print(f"[INFO] Starting filtering with correspondence (Reading from {line_dir_name})...")
     project_and_establish_correspondences(
         camerasInfo, near_image_ids,
         images_path,
         depth_path,
         output_path=output_path,
+        line_dir_name=line_dir_name, # 将动态的文件夹名称传入
         near_num=20,
         match_count=4
     )

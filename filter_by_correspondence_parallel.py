@@ -28,7 +28,8 @@ def process_single_image(args):
     # 为了避免与外层多进程发生严重的 CPU 线程争抢，限制 Numba 内部的并行线程数为 1
     numba.set_num_threads(1) 
     
-    img_id, nimg_ids, camerasInfo, images_path, depth_path, output_path, match_count, t_angle, t_dist, t_overlap = args
+    # 增加 line_dir_name 参数用于接收文件夹名称
+    img_id, nimg_ids, camerasInfo, images_path, depth_path, output_path, match_count, t_angle, t_dist, t_overlap, line_dir_name = args
     img_id = int(img_id)
     
     cam_dict = camerasInfo[img_id]
@@ -47,13 +48,13 @@ def process_single_image(args):
         img = cv2.imread(os.path.join(images_path, cam_dict['img_name']+'.tif'), 0)
         depth = read_depth(os.path.join(depth_path, cam_dict['img_name']+'.tif.geometric.bin'))
     
-    # 2. 提取当前视角 lines
-    lines = parse_line_segments(os.path.join(output_path, 'lsd_lines'), img_id+1, width, height).reshape(-1, 2, 2)
+    # 2. 提取当前视角 lines (根据 line_dir_name 动态读取文件夹)
+    lines = parse_line_segments(os.path.join(output_path, line_dir_name), img_id+1, width, height).reshape(-1, 2, 2)
     #viz_lines2D2(img, lines, os.path.join(output_path, 'visualize'), f"{os.path.splitext(img_name)[0]}")
     
     valid_idx_all_local = []
 
-    # 3. 邻近视角循环：寻找匹配 (去掉了这里的内层 tqdm，防止多进程下输出混乱)
+    # 3. 邻近视角循环：寻找匹配
     for nimg_id in nimg_ids:
         if int(nimg_id) == int(img_id): continue
         
@@ -69,7 +70,8 @@ def process_single_image(args):
         else:
             nimg = cv2.imread(os.path.join(images_path, ncam_dict['img_name']+'.tif'), 0)
         
-        nlines = parse_line_segments(os.path.join(output_path, 'lsd_lines'), int(nimg_id)+1, nwidth, nheight).reshape(-1, 2, 2)
+        # 读取邻近视角 lines (根据 line_dir_name 动态读取文件夹)
+        nlines = parse_line_segments(os.path.join(output_path, line_dir_name), int(nimg_id)+1, nwidth, nheight).reshape(-1, 2, 2)
 
         # --- 1. 投影阶段 (Projection) ---
         lines_proj, line_indices = views_transform_reverse_fast(nimg, lines, ncam_dict, img, depth, cam_dict)
@@ -107,7 +109,7 @@ def process_single_image(args):
     return img_id, final_valid_indices, len(final_valid_indices), len(lines), img_name
 
 
-def project_and_establish_correspondences(camerasInfo, overlap_images, images_path, depth_path, output_path, near_num=20, match_count=4, t_angle=10, t_dist=10, t_overlap=0.3, max_workers=None):
+def project_and_establish_correspondences(camerasInfo, overlap_images, images_path, depth_path, output_path, line_dir_name, near_num=20, match_count=4, t_angle=10, t_dist=10, t_overlap=0.3, max_workers=None):
     """
     提取线段、寻找邻近视角匹配并过滤 (多进程并行版)。
     """
@@ -116,13 +118,13 @@ def project_and_establish_correspondences(camerasInfo, overlap_images, images_pa
     
     valid_idx_images_all = {}
 
-    # 1. 将数据打包为任务列表
+    # 1. 将数据打包为任务列表，加入 line_dir_name
     tasks = []
     for img_id, nimg_ids in overlap_images.items():
         nimg_ids = nimg_ids[:near_num]  # 只考虑前 near_num 个邻近视角
         tasks.append((
             img_id, nimg_ids, camerasInfo, images_path, depth_path, 
-            output_path, match_count, t_angle, t_dist, t_overlap
+            output_path, match_count, t_angle, t_dist, t_overlap, line_dir_name
         ))
 
     # 默认使用系统物理核心数（避免过度分配）
@@ -197,6 +199,13 @@ def extract_lines(img_id, cam_dict, images_path, output_path):
 
 
 if __name__ == "__main__":
+    ####################################### 运行模式配置 #######################################
+    # 选择模式: 
+    # "lsd" = 使用 LSD 提取线段，并进行匹配
+    # "md"  = 跳过提取步骤，直接从 md_lines 文件夹读取线段并匹配
+    LINE_MODE = "md"  
+    ##########################################################################################
+
     ####################################### 参数 #######################################
     dataset_path = r"/home/rylynn/Pictures/LinesDetection_Workspace/datasets/"
     dataset_name = "Dublin_with_down/block2"
@@ -205,54 +214,64 @@ if __name__ == "__main__":
     ####################################### 路径 #######################################
     sparse_model_path = os.path.join(workspace, 'sparse')
     output_path = os.path.join(workspace, 'intermediate_results')
-    images_path=os.path.join(workspace, 'images')
-    depth_path=os.path.join(workspace, 'depth_maps')
+    images_path = os.path.join(workspace, 'images')
+    depth_path = os.path.join(workspace, 'depth_maps')
 
     # 1. 数据准备：读取稀疏模型
     camerasInfo, points_in_images = load_sparse_model(sparse_model_path, image_scale=1)
     print(f"[INFO] Loaded {len(camerasInfo)} images.")
 
     # 2. 读取所有航片的邻近视角和不重叠航片序号
-    # 读取near_image_ids
     json_files = [f for f in os.listdir(output_path) if f.startswith("near_image_ids_") and f.endswith(".json")]
     with open(os.path.join(output_path, json_files[0]), "r") as f:
         near_image_ids = json.load(f)
     near_image_ids = {int(k):v for k,v in near_image_ids.items()}
     
-    # 读取nonoverlap_ids
     txt_files = [f for f in os.listdir(output_path) if f.startswith("nonoverlap_image_ids_") and f.endswith(".txt")]
     nonoverlap_ids = []
     with open(os.path.join(output_path, txt_files[0]), "r") as f:
         for line in f:
             nonoverlap_ids.append(int(line.strip()))
 
-    # 3. 提取线段
-    output_lsd_path = os.path.join(output_path, 'lsd_lines')
-    os.makedirs(output_lsd_path, exist_ok=True)
-    # 设置并行进程数，建议为 CPU 核心数或稍小
-    max_workers = os.cpu_count() 
-    with ProcessPoolExecutor(max_workers=max_workers) as executor:
-        # 创建任务列表
-        futures = [
-            executor.submit(extract_lines, i, camerasInfo[i], images_path, output_path)
-            for i in range(len(camerasInfo))
-        ]
-        
-        # 使用 tqdm 显示进度
-        for future in tqdm(as_completed(futures), total=len(futures), desc="Extracting lines (Parallel)"):
-            try:
-                future.result()
-            except Exception as e:
-                print(f"Task failed: {e}")
+    # 3. 提取线段阶段：根据 LINE_MODE 决定是否运行提取任务
+    if LINE_MODE == "lsd":
+        print("[INFO] Mode: LSD. Starting line extraction...")
+        output_lsd_path = os.path.join(output_path, 'lsd_lines')
+        os.makedirs(output_lsd_path, exist_ok=True)
+        max_workers = os.cpu_count() 
+        with ProcessPoolExecutor(max_workers=max_workers) as executor:
+            futures = [
+                executor.submit(extract_lines, i, camerasInfo[i], images_path, output_path)
+                for i in range(len(camerasInfo))
+            ]
+            for future in tqdm(as_completed(futures), total=len(futures), desc="Extracting lines (Parallel)"):
+                try:
+                    future.result()
+                except Exception as e:
+                    print(f"Task failed: {e}")
+        # 设置后续读取的文件夹
+        line_dir_name = 'lsd_lines'
 
+    elif LINE_MODE == "md":
+        print("[INFO] Mode: MD. Skipping extraction, reading existing lines from 'md_lines'...")
+        # 确保该文件夹存在以防报错
+        if not os.path.exists(os.path.join(output_path, 'md_lines')):
+            print(f"[WARNING] Directory '{os.path.join(output_path, 'md_lines')}' does not exist!")
+        # 设置后续读取的文件夹
+        line_dir_name = 'md_lines'
+        
+    else:
+        raise ValueError("Unsupported LINE_MODE. Please choose 'lsd' or 'md'.")
 
     # 4. 根据邻近视角，顺序寻找有匹配的线段
-    print("[INFO] Starting filtering with correspondence...")
+    print(f"[INFO] Starting filtering with correspondence (Reading from {line_dir_name})...")
     project_and_establish_correspondences(
-        camerasInfo, near_image_ids,
+        camerasInfo, 
+        near_image_ids,
         images_path,
         depth_path,        
         output_path=output_path,
+        line_dir_name=line_dir_name, # 将动态的文件夹名称传入
         near_num=20,
         match_count=4
     )
