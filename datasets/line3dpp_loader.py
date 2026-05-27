@@ -14,7 +14,7 @@ def parse_line_segments(line3dpp_folder, img_id, width, height):
         height: 图像高度
 
     返回:
-        segments: 包含线段信息的numpy数组，形状为(N, 4)，其中N为线段数量。
+        segments: 包含线段信息的numpy数组，形状为(N, 4)，其中N为线段数量。(y1,x1,y2,x2)
     """
     filename = 'segments_L3D++_'+ str(img_id) + '_' + str(width) + 'x' + str(height) + '.bin'
     filepath = os.path.join(line3dpp_folder, 'L3D++_data', filename)
