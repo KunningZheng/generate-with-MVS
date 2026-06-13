@@ -1080,3 +1080,34 @@ def views_transform_reverse_fast(nimg, image_lines, ncam_dict, img, depth, cam_d
 
     return nimage_lines, line_indices    
 
+
+def extract_3d_directions(lines_2d, depthmap, cam_dict):
+    """
+    通过投影线段的两个端点到3D空间，提取3D线段的方向向量
+    - lines_2d shape: (N, 2, 2) 端点坐标形式通常为(x/col, y/row)
+    """
+    # 获取深度 (N, 2)
+    depths = get_depth_from_depthmap_fast(depthmap, lines_2d)
+    
+    # 获取有效的线段掩码 (两个端点深度都要>0)
+    valid_mask = (depths[:, 0] > 0) & (depths[:, 1] > 0)
+    
+    # 展平以便统一计算
+    u_flat = lines_2d[:, :, 1].flatten() # 行号 y
+    v_flat = lines_2d[:, :, 0].flatten() # 列号 x
+    depth_flat = depths.flatten()
+    
+    # 投影到三维 (4, 2N)
+    homo3d = cam2world(u_flat, v_flat, depth_flat, cam_dict)
+    
+    # 转换回 (N, 2, 3)
+    pts3d = homo3d[:3, :].T
+    pts3d = pts3d.reshape(-1, 2, 3)
+    
+    # 计算方向向量 (p2 - p1)
+    dirs = pts3d[:, 1, :] - pts3d[:, 0, :]
+    norms = np.linalg.norm(dirs, axis=1, keepdims=True)
+    norms[norms == 0] = 1e-8 # 避免除零
+    dirs = dirs / norms
+    
+    return dirs, valid_mask

@@ -208,7 +208,7 @@ if __name__ == "__main__":
 
     ####################################### 参数 #######################################
     dataset_path = r"/home/rylynn/Pictures/LinesDetection_Workspace/datasets/"
-    dataset_name = "Dublin_with_down/block2"
+    dataset_name = "Dublin_with_down/train_T_315000_233500_finaltry"
     workspace = os.path.join(dataset_path, dataset_name)
 
     ####################################### 路径 #######################################
@@ -227,11 +227,11 @@ if __name__ == "__main__":
         near_image_ids = json.load(f)
     near_image_ids = {int(k):v for k,v in near_image_ids.items()}
     
-    txt_files = [f for f in os.listdir(output_path) if f.startswith("nonoverlap_image_ids_") and f.endswith(".txt")]
-    nonoverlap_ids = []
-    with open(os.path.join(output_path, txt_files[0]), "r") as f:
-        for line in f:
-            nonoverlap_ids.append(int(line.strip()))
+    # txt_files = [f for f in os.listdir(output_path) if f.startswith("nonoverlap_image_ids_") and f.endswith(".txt")]
+    # nonoverlap_ids = []
+    # with open(os.path.join(output_path, txt_files[0]), "r") as f:
+    #     for line in f:
+    #         nonoverlap_ids.append(int(line.strip()))
 
     # 3. 提取线段阶段：根据 LINE_MODE 决定是否运行提取任务
     if LINE_MODE == "lsd":

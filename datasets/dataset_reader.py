@@ -194,3 +194,34 @@ def load_depth_float32(depth_path):
     depth_in_meters = image / 10000.0  # cm -> meters
     
     return depth_in_meters
+
+
+def read_normal(path):
+    """
+    专门用于读取 COLMAP 稠密法向图 (.bin) 的函数
+    返回形状为 (H, W, 3) 且数据类型为 float32 的 numpy 数组
+    """
+    with open(path, "rb") as fid:
+        # 读取文件头，获取法向图的宽、高、通道数（法向图 channels 通常为 3）
+        width, height, channels = np.genfromtxt(fid, delimiter="&", max_rows=1,
+                                                usecols=(0, 1, 2), dtype=int)
+        fid.seek(0)
+        num_delimiter = 0
+        byte = fid.read(1)
+        while True:
+            if byte == b"&": 
+                num_delimiter += 1
+                if num_delimiter >= 3:
+                    break
+            byte = fid.read(1)
+        
+        # 读取接下来的二进制 float32 数据
+        array = np.fromfile(fid, np.float32)
+        
+    # 按照 COLMAP 的 Fortran 顺序 (order="F") 重构维度
+    array = array.reshape((width, height, channels), order="F")
+    
+    # 将轴从 (W, H, C) 转换成标准的 OpenCV/NumPy 格式 (H, W, C)
+    # 去掉了原先的 .squeeze()，严格保证通道数 3 固定存在
+    normal_map = np.transpose(array, (1, 0, 2))
+    return normal_map
