@@ -7,6 +7,10 @@ import sys
 from tqdm import tqdm
 from shapely.geometry import LineString, MultiPoint, Point
 
+# Direct execution adds evaluate/ to sys.path; local datasets lives one level up.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
 from datasets.line3dpp_loader import parse_lines3dpp
 
 class LineEvaluator:
@@ -625,12 +629,14 @@ if __name__ == "__main__":
         'ELSRPP_LSD_ridge_enhance_noisefilter',
         'ELSRPP_md',
         'ELSRPP_Ours_ridge_enhance_noisefilter',
+        "ELSRPP_Ours_stage10_debug",
+        "ELSRPP_md_without_noisefilter"
     )
 
     # 只需要在这里修改评估对象：
     # PRED_LINES_PATH = 'all'  # 评估全部五个目录
     # PRED_LINES_PATH = f'{workspace}Line3D++_md'  # 只评估一个目录
-    PRED_LINES_PATH = 'all'
+    PRED_LINES_PATH = f'{workspace}ELSRPP_Ours_stage10_debug'
 
     # all 模式使用子进程重用下面的单路径评估流程。
     selected_path = os.environ.get(
