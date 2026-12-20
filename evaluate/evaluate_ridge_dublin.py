@@ -1,6 +1,5 @@
 """Evaluate reconstructed 3D line segments against manually labelled ridges."""
 
-from array import array
 import csv
 import json
 import math
@@ -30,22 +29,6 @@ METHODS = (
     'sup5_s10_5'
 )
 DUBLIN_REGISTRATION_FILE = Path(__file__).resolve().parent / "dublin_registration.txt"
-# These Dublin methods use raw TXT geometry and the same fixed registration
-# as evaluate_dublin.py. Other methods can use their absolute-coordinate OBJ.
-METHOD_REGISTRATION_FILES = {
-    method: DUBLIN_REGISTRATION_FILE
-    for method in (
-        'sup0_s10_5',
-        'sup1_s10_5',
-        'sup2_s10_5',
-        'sup3_s10_5',
-        'sup4_s10_5',
-        'sup5_s10_5',
-        'sup5_s10_3',
-        'sup5_s10_0',
-        "ELSRPP_Ours_stage10_debug",
-    )
-}
 DISTANCE_THRESHOLD_M = 0.3
 ANGLE_THRESHOLD_DEG = 10.0
 SAMPLE_STEP_M = 0.05
@@ -119,83 +102,13 @@ def gt_bounds(ridges, padding):
     return points.min(axis=0) - padding, points.max(axis=0) + padding
 
 
-def read_candidate_obj_segments(path, building_bounds):
-    """Read OBJ lines, retaining every segment whose AABB meets the GT AABB.
-
-    Pass None for building_bounds to read all segments for export.
-    The filter is exact for the requested threshold: a segment within the
-    threshold of any GT point must overlap at least one padded building box.
-    """
-    vertices = array("d")
-    starts, ends = [], []
-    total_segments = 0
-
-    def vertex(index, line_number):
-        vertex_count = len(vertices) // 3
-        resolved = index - 1 if index > 0 else vertex_count + index
-        if resolved < 0 or resolved >= vertex_count:
-            raise ValueError(
-                f"{path} 第 {line_number} 行引用无效顶点索引 {index}"
-            )
-        offset = 3 * resolved
-        return np.array(vertices[offset:offset + 3], dtype=float)
-
-    with path.open("r", encoding="utf-8", errors="strict") as infile:
-        for line_number, raw_line in enumerate(infile, start=1):
-            parts = raw_line.split()
-            if not parts or parts[0].startswith("#"):
-                continue
-            if parts[0] == "v":
-                if len(parts) < 4:
-                    raise ValueError(f"{path} 第 {line_number} 行顶点格式无效")
-                try:
-                    coords = tuple(float(value) for value in parts[1:4])
-                except ValueError as exc:
-                    raise ValueError(f"{path} 第 {line_number} 行顶点坐标无效") from exc
-                if not all(math.isfinite(value) for value in coords):
-                    raise ValueError(f"{path} 第 {line_number} 行包含非有限坐标")
-                vertices.extend(coords)
-            elif parts[0] == "l":
-                if len(parts) < 3:
-                    raise ValueError(f"{path} 第 {line_number} 行线段格式无效")
-                try:
-                    indices = [int(token.split("/", 1)[0]) for token in parts[1:]]
-                except ValueError as exc:
-                    raise ValueError(f"{path} 第 {line_number} 行顶点索引无效") from exc
-                for first, second in zip(indices, indices[1:]):
-                    start = vertex(first, line_number)
-                    end = vertex(second, line_number)
-                    total_segments += 1
-                    if np.array_equal(start, end):
-                        raise ValueError(f"{path} 第 {line_number} 行是零长度线段")
-                    if building_bounds is not None:
-                        segment_max = np.maximum(start, end)
-                        segment_min = np.minimum(start, end)
-                        if not any(
-                            np.all(segment_max >= bounds_min)
-                            and np.all(segment_min <= bounds_max)
-                            for bounds_min, bounds_max in building_bounds
-                        ):
-                            continue
-                    starts.append(start)
-                    ends.append(end)
-
-    if total_segments == 0:
-        raise ValueError(f"OBJ 中没有线段: {path}")
-    if starts:
-        return np.vstack(starts), np.vstack(ends), total_segments
-    return np.empty((0, 3)), np.empty((0, 3)), total_segments
-
-
 def read_registered_txt_candidates(folder, center_path, registration_path, building_bounds):
-    """Apply the complete common similarity transform before the GT AABB filter."""
-    from evaluate.evaluate_dublin import (
-        load_your_lines, read_optimized_registration, transform_lines,
-    )
+    """Use the Mesh evaluation transform before filtering against ridge bounds."""
+    from evaluate.evaluate_dublin import load_registered_lines
+    from evaluate.registration import read_optimized_registration
+
     registration = read_optimized_registration(registration_path)
-    lines = load_your_lines(str(folder), center_path, registration['initial_translation'])
-    lines = transform_lines(lines, registration['translation_delta'], registration['scale'],
-                            registration['pivot'], registration['rotation_deg'])
+    lines = load_registered_lines(folder, center_path, registration)
     geometry = np.asarray([line['geometry'] for line in lines], dtype=float)
     if building_bounds is None:
         return geometry[:, 0], geometry[:, 1], len(geometry)
@@ -411,24 +324,17 @@ def main():
     building_rows = []
     input_sources = {}
     for method in METHODS:
-        obj_path = GEO_ALIGNED_DIR / method / "lines_absolute.obj"
+        folder = GEO_ALIGNED_DIR / method
         print(f"Evaluating {method} ...", flush=True)
-        if method in METHOD_REGISTRATION_FILES:
-            registration_path = METHOD_REGISTRATION_FILES[method]
-            starts, ends, total_segments = read_registered_txt_candidates(
-                GEO_ALIGNED_DIR / method, GEO_ALIGNED_DIR / "center_coords.txt",
-                registration_path, input_bounds,
-            )
-            input_sources[method] = {
-                "source": str(GEO_ALIGNED_DIR / method), "format": "Line3D++ TXT",
-                "registration": str(registration_path),
-            }
-            print(f"  Common registration: {registration_path}", flush=True)
-        else:
-            starts, ends, total_segments = read_candidate_obj_segments(
-                obj_path, input_bounds
-            )
-            input_sources[method] = {"source": str(obj_path), "format": "absolute-coordinate OBJ"}
+        starts, ends, total_segments = read_registered_txt_candidates(
+            folder, GEO_ALIGNED_DIR / "center_coords.txt",
+            DUBLIN_REGISTRATION_FILE, input_bounds,
+        )
+        input_sources[method] = {
+            "source": str(folder), "format": "Line3D++ TXT",
+            "registration": str(DUBLIN_REGISTRATION_FILE),
+        }
+        print(f"  Common registration: {DUBLIN_REGISTRATION_FILE}", flush=True)
         if EXPORT_OBJ:
             geometry = np.stack((starts, ends), axis=1)
             candidates = candidate_mask(starts, ends, building_bounds)

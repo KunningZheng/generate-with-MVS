@@ -27,7 +27,7 @@ python evaluate/evaluate_large_building.py --main
 python evaluate/evaluate_large_building.py
 ```
 
-屋脊结果写入 `evaluate/ridge_results/{dublin,nanjing}/`。Dublin 的原始 TXT 使用公共配准，已对齐的 OBJ 使用绝对坐标。南京屋脊使用 `geo_aligned/optimized_translation.txt`。长度召回率按 GT 线段上满足距离与方向条件的采样区间长度计算。
+屋脊结果写入 `evaluate/ridge_results/{dublin,nanjing}/`。Dublin 屋脊与 Mesh 共用 TXT 加载和配准逻辑，两个基线和全部 sup* 方法均使用 dublin_registration.txt。每个方法目录须有唯一的 Line3D++*.txt，兼容带参数的基线文件名。OBJ 仅用于导出。南京屋脊使用 `geo_aligned/optimized_translation.txt`。长度召回率按 GT 线段上满足距离与方向条件的采样区间长度计算。
 
 Dublin 大型建筑使用原始局部坐标，默认排除与竖直方向夹角不超过 5° 的 GT。主对比写入 `evaluate/large_building_results/`，消融写入其 `ablation_modes/` 子目录。
 

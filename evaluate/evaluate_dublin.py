@@ -533,6 +533,13 @@ def roi_line_mask(geometry, mesh_min, mesh_max, inset=50.0):
     return in_bbox & in_xy
 
 
+def load_registered_lines(folder, center_path, registration):
+    """Apply the saved transform to raw TXT lines before any spatial filtering."""
+    lines = load_your_lines(str(folder), center_path, registration['initial_translation'])
+    return transform_lines(lines, registration['translation_delta'], registration['scale'],
+                           registration['pivot'], registration['rotation_deg'])
+
+
 def evaluate(workspace, names, registration_path, mesh, output, sample_step):
     """Evaluate lines against the mesh, applying registration from the fixed transform."""
     mesh = workspace / mesh
@@ -540,16 +547,11 @@ def evaluate(workspace, names, registration_path, mesh, output, sample_step):
     registration = read_optimized_registration(registration_path)
     registration_path = str(registration_path.resolve())
     center_path = workspace / 'center_coords.txt'
-    initial_translation = registration['initial_translation']
     evaluator = LineEvaluator(str(mesh))
     samples, rows, line_lengths = [], [], {}
     for name in names:
-        # Recover the initial manual translation from the persisted transform,
-        # avoiding changes to manual_translation.txt silently affecting evaluation.
-        lines = load_your_lines(str(workspace / name), center_path, initial_translation)
+        lines = load_registered_lines(workspace / name, center_path, registration)
         n_loaded = len(lines)
-        lines = transform_lines(lines, registration['translation_delta'], registration['scale'],
-                                registration['pivot'], registration['rotation_deg'])
         geometry = np.asarray([line['geometry'] for line in lines])
         mask = roi_line_mask(geometry, evaluator.mesh_min_bound, evaluator.mesh_max_bound)
         ids = np.flatnonzero(mask)
