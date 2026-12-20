@@ -1,0 +1,29 @@
+-8.617651417 5.678137340 -3.714498009
+# reference_reconstruction
+ELSRPP_ours_stage10_mode6
+# translation_delta_x y z
+-0.333951417 0.466737340 0.744877991
+# scale
+0.999822150
+# rotation_xyz_degrees
+-0.150989727 0.163922357 0.209664827
+# scale_pivot_x y z
+315246.699970000 233757.347480000 18.117624000
+# objective_before
+0.615387508
+# objective_after
+0.173887079
+# subset_median_endpoint_before_after
+0.593235373 0.165149584
+# training_lines
+2500
+# validation_lines
+5000
+# validation_loss_before
+0.5979641591827033
+# validation_loss_after
+0.16938756970771895
+# validation_endpoint_before
+0.5881089568138123
+# validation_endpoint_after
+0.16667264699935913

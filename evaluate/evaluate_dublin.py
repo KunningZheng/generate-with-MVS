@@ -1,15 +1,33 @@
+"""Dublin evaluation with one fixed ELSRPP registration and a 50 m XY inset."""
+from array import array
 import csv
-import numpy as np
+import json
+from pathlib import Path
 import os
+
+import numpy as np
 import open3d as o3d
-import subprocess
-import sys
 from tqdm import tqdm
 
-# Direct execution adds evaluate/ to sys.path; local datasets lives one level up.
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if __package__:
+    from .registration import read_vector, read_optimized_registration, transform_lines
+else:
+    from registration import read_vector, read_optimized_registration, transform_lines
 
-from datasets.line3dpp_loader import parse_lines3dpp
+DEFAULT_WORKSPACE = Path('/home/rylynn/Pictures/LinesDetection_Workspace/datasets/Dublin_with_down/train_T_315000_233500_finaltry/geo_aligned')
+DEFAULT_REGISTRATION = Path(__file__).with_name('dublin_registration.txt')
+DEFAULT_OUTPUT = Path(__file__).parent / 'results' / 'dublin'
+PRED_LINE_NAMES = (
+    'sup0_s10_5',
+    'sup1_s10_5',
+    'sup2_s10_5',
+    'sup3_s10_5',
+    'sup4_s10_5',
+    'sup5_s10_5',
+    'sup5_s10_3',
+    'sup5_s10_0',
+)
+DISTANCE_BATCH_POINTS = 250000
 
 class LineEvaluator:
     def __init__(self, gt_mesh_path):
@@ -17,19 +35,56 @@ class LineEvaluator:
         初始化评估器，加载真值 Mesh 并构建 RaycastingScene
         """
         print(f"Loading GT mesh from {gt_mesh_path}...")
-        self.mesh = o3d.t.io.read_triangle_mesh(gt_mesh_path)
-        
-        # ---> 新增：提取 Mesh 的顶点坐标并计算 AABB 包围盒 <---
-        positions = self.mesh.vertex.positions.cpu().numpy()
-        self.mesh_min_bound = positions.min(axis=0)
-        self.mesh_max_bound = positions.max(axis=0)
+        # OBJ import through Assimp can quantize absolute coordinates BEFORE
+        # exposing float64 vertices. Parse the numeric text directly instead.
+        vertices, triangles = array('d'), array('i')
+        with open(gt_mesh_path, encoding='utf-8') as mesh_file:
+            for row in mesh_file:
+                fields = row.split()
+                if not fields:
+                    continue
+                if fields[0] == 'v':
+                    vertices.extend(float(value) for value in fields[1:4])
+                elif fields[0] == 'f':
+                    count = len(vertices) // 3
+                    face = []
+                    for token in fields[1:]:
+                        if token.startswith('#'):
+                            break
+                        index = int(token.split('/')[0])
+                        if index == 0:
+                            raise ValueError("OBJ vertex indices cannot be zero")
+                        face.append(index - 1 if index > 0 else count + index)
+                    if len(face) != 3:
+                        raise ValueError("Expected triangulated OBJ mesh")
+                    triangles.extend(face)
+        positions = np.frombuffer(vertices, dtype=np.float64).reshape(-1, 3)
+        indices = np.frombuffer(triangles, dtype=np.int32).reshape(-1, 3)
+        if not len(positions) or not len(indices):
+            raise ValueError(f"Empty triangle mesh: {gt_mesh_path}")
+        if indices.min() < 0 or indices.max() >= len(positions):
+            raise ValueError("OBJ face references missing vertex")
+        self.mesh_min_bound = positions.min(axis=0).copy()
+        self.mesh_max_bound = positions.max(axis=0).copy()
+        self.query_origin = (self.mesh_min_bound + self.mesh_max_bound) / 2
+        positions -= self.query_origin
         print(f"Mesh BBox Min: {self.mesh_min_bound}")
         print(f"Mesh BBox Max: {self.mesh_max_bound}")
-        
-        print("Building Raycasting Scene for exact surface distance queries...")
+        print(f"Float64-to-local query origin: {self.query_origin}")
+        print("Building Raycasting Scene for exact surface distance queries...", flush=True)
+        self.mesh = o3d.t.geometry.TriangleMesh(
+            o3d.core.Tensor(positions.astype(np.float32)),
+            o3d.core.Tensor(indices.copy()))
         self.scene = o3d.t.geometry.RaycastingScene()
         self.scene.add_triangles(self.mesh)
         print("Raycasting Scene built.")
+
+    def distances(self, points):
+        """Accept absolute float64 coordinates; cast only after recentering."""
+        points = np.asarray(points, dtype=np.float64)
+        local = (points - self.query_origin).reshape(-1, 3).astype(np.float32)
+        return self.scene.compute_distance(o3d.core.Tensor(local)).numpy().reshape(
+            points.shape[:-1])
 
     def filter_lines_out_of_bounds(self, lines, margin=1.0):
         """
@@ -40,20 +95,20 @@ class LineEvaluator:
         # 确保不会误删刚好在边缘、但还在阈值计算范围内的线段
         min_b = self.mesh_min_bound - margin
         max_b = self.mesh_max_bound + margin
-        
+
         for line_data in lines:
             p_start = line_data['geometry'][0]
             p_end = line_data['geometry'][1]
-            
+
             # 计算单条线段的包围盒
             line_min = np.minimum(p_start, p_end)
             line_max = np.maximum(p_start, p_end)
-            
+
             # AABB 碰撞检测：判断线段的包围盒是否与 Mesh 的包围盒相交
             # 如果在所有维度上 (线段最小值 <= 边界最大值) 且 (线段最大值 >= 边界最小值)，则视为相交
             if np.all(line_min <= max_b) and np.all(line_max >= min_b):
                 filtered_lines.append(line_data)
-                
+
         print(f"BBox Filter: {len(lines)} -> {len(filtered_lines)} (Removed {len(lines) - len(filtered_lines)} out-of-bounds lines)")
         return filtered_lines
 
@@ -66,16 +121,16 @@ class LineEvaluator:
         """
         vec = line_end - line_start
         length = np.linalg.norm(vec)
-        
+
         if length < 1e-6:
             return np.array([line_start]), length
-        
+
         # 计算采样点数量
         n_samples = int(np.ceil(length / sample_step)) + 1
-        
+
         # 生成 t 值 [0, 1]
         t = np.linspace(0, 1, n_samples)
-        
+
         # 插值生成点: P = A + t * (B - A)
         sampled_points = line_start[None, :] + t[:, None] * vec[None, :]
         return sampled_points, length
@@ -161,7 +216,7 @@ class LineEvaluator:
                 '>=10': length_summary(image_supports >= 10),
             },
         }
-    
+
 
     def compute_metrics(self, lines, thresholds_m=[0.1, 0.3, 0.6, 0.9], sample_step=0.01, long_line_th=10.0):
         """
@@ -173,58 +228,50 @@ class LineEvaluator:
         # 容差 margin 设为最大距离阈值
         max_th = max(thresholds_m)
         lines = self.filter_lines_out_of_bounds(lines, margin=max_th)
-        
+
         if len(lines) == 0:
             print("Warning: No lines left after filtering!")
             self.fragmentation_stats = self.compute_fragmentation_stats([], [])
+            self.per_line_endpoint_distances = np.empty((0, 2))
             self.surface_distance_stats = {}
+            self.endpoint_distance_stats = {
+                'median_min_endpoint_dist_m': float('nan')}
             return {}, (0, 0, 0, 0, 0, 0), (0.0,) * 17
-            
+
         list_ratios = {th: [] for th in thresholds_m}
         list_lengths = []
 
         # ---> 新增：用于存储每条长线的平均距离 <---
         long_line_dists = []
         endpoint_dists = []
+        per_line_endpoint_distances = []
+        min_endpoint_dists = []
         long_line_endpoint_dists = []
         # Per-line surface-distance statistics. These are more robust than
         # endpoint-only errors because 2D line endpoints may be truncated.
         line_mean_dists = []
         line_median_dists = []
         line_p90_dists = []
-        
+
         # --- 1. 遍历每一条线进行距离计算 ---
         print("Evaluating lines against mesh surface...")
-        for line_data in tqdm(lines):
-            p_start = line_data['geometry'][0]
-            p_end = line_data['geometry'][1]
-            
-            # 步骤 A: 采样
-            samples, length = self.sample_points_on_line(p_start, p_end, sample_step)
+        for line_data, length, dists, endpoint_query_dists in iter_line_distances(
+                lines, self, sample_step):
             list_lengths.append(length)
-            
-            # 步骤 B: 查询 RaycastingScene 计算到 Mesh 表面的最短距离
-            # 注意：Open3D 张量模块通常需要 Float32 类型数据
-            # Query samples and endpoints together through the shared scene.
-            query_points = o3d.core.Tensor(
-                np.concatenate([samples, np.asarray([p_start, p_end])]),
-                dtype=o3d.core.Dtype.Float32
-            )
-            query_dists = self.scene.compute_distance(query_points).numpy()
-            dists = query_dists[:-2]
-            endpoint_query_dists = query_dists[-2:]
 
             line_mean_dists.append(float(np.mean(dists)))
             line_median_dists.append(float(np.median(dists)))
             line_p90_dists.append(float(np.percentile(dists, 90)))
             endpoint_distance = np.mean(endpoint_query_dists)
             endpoint_dists.append(endpoint_distance)
+            per_line_endpoint_distances.append(endpoint_query_dists.copy())
+            min_endpoint_dists.append(float(np.min(endpoint_query_dists)))
 
             # ---> 新增：如果线段长度大于阈值（10m），则计算该线段上所有采样点距离的平均值并记录 <---
             if length > long_line_th:
                 long_line_dists.append(np.mean(dists))
                 long_line_endpoint_dists.append(endpoint_distance)
-            
+
             # 步骤 C: 针对不同阈值计算 Inlier Ratio
             for th in thresholds_m:
                 # 统计距离小于阈值的采样点比例
@@ -233,7 +280,7 @@ class LineEvaluator:
 
         list_lengths = np.array(list_lengths)
         self.fragmentation_stats = self.compute_fragmentation_stats(list_lengths, lines)
-        
+
         # --- 3. 汇总指标 ---
         results = {}
         for th in thresholds_m:
@@ -282,12 +329,16 @@ class LineEvaluator:
         avg_line_supports = np.mean([l.get('n_line_supports', 0) for l in lines])
         img_supports = np.asarray([l.get('n_img_supports', 0) for l in lines])
         line_supports = np.asarray([l.get('n_line_supports', 0) for l in lines])
-        
+
         # ---> 新增：计算长线平均距离 <---
         num_long_lines = len(long_line_dists)
         avg_long_line_dist = np.mean(long_line_dists) if num_long_lines > 0 else 0.0
         avg_endpoint_dist = np.mean(endpoint_dists)
+        self.per_line_endpoint_distances = np.asarray(per_line_endpoint_distances)
         median_endpoint_dist = np.median(endpoint_dists)
+        self.endpoint_distance_stats = {
+            'median_min_endpoint_dist_m': float(np.median(min_endpoint_dists))
+        }
         max_endpoint_dist = np.max(endpoint_dists)
         endpoint_percentiles = np.percentile(endpoint_dists, [75, 90, 95, 99])
         trimmed_endpoint_dist = self.trimmed_mean(endpoint_dists)
@@ -321,7 +372,7 @@ class LineEvaluator:
             'median_of_line_p90_dist': float(np.median(line_p90_dists)),
             'p90_of_line_p90_dist': float(np.percentile(line_p90_dists, 90)),
         }
-        
+
         # ---> 修改：增加长线统计返回项 <---
         return (
             results,
@@ -349,131 +400,86 @@ class LineEvaluator:
         )
 
 
-def read_vector(path):
-    """Read one whitespace-separated 3-vector from the first line."""
-    with open(path, 'r', encoding='utf-8') as vector_file:
-        values = np.asarray(
-            list(map(float, vector_file.readline().strip().split())), dtype=float
-        )
-    if values.shape != (3,):
-        raise ValueError(f"Expected three values in {path}, got {values}")
-    return values
-
-
-def read_optimized_registration(path):
-    """Read the registration format written by search_dublin_manual.py."""
-    with open(path, 'r', encoding='utf-8') as result_file:
-        lines = [line.strip() for line in result_file if line.strip()]
-
-    optimized_translation = np.asarray(
-        list(map(float, lines[0].split())), dtype=float
+def load_your_lines(folder_path, lines_center_path, manual_trans_path):
+    """Stream geometry and support counts; do not materialize 2-D observations."""
+    paths = sorted(
+        os.path.join(folder_path, name) for name in os.listdir(folder_path)
+        if name.startswith('Line3D++') and name.endswith('.txt')
     )
-    fields = {}
-    for index, line in enumerate(lines[1:], start=1):
-        if line.startswith('#') and index + 1 < len(lines):
-            fields[line[1:].strip()] = lines[index + 1]
-
-    try:
-        delta = np.asarray(
-            list(map(float, fields['translation_delta_x y z'].split())),
-            dtype=float,
-        )
-        scale = float(fields['scale'])
-        rotation_deg = np.asarray(
-            list(map(float, fields['rotation_xyz_degrees'].split())),
-            dtype=float,
-        )
-        pivot = np.asarray(
-            list(map(float, fields['scale_pivot_x y z'].split())), dtype=float
-        )
-    except (KeyError, ValueError) as error:
-        raise ValueError(
-            f"Invalid optimized registration file {path}: {error}"
-        ) from error
-
-    vectors = (optimized_translation, delta, rotation_deg, pivot)
-    if any(vector.shape != (3,) for vector in vectors):
-        raise ValueError(f"Expected 3-vectors in optimized registration file {path}")
-
-    return {
-        'initial_translation': optimized_translation - delta,
-        'optimized_translation': optimized_translation,
-        'translation_delta': delta,
-        'scale': scale,
-        'rotation_deg': rotation_deg,
-        'pivot': pivot,
-    }
+    if len(paths) != 1:
+        raise ValueError(f"Expected exactly one Line3D++ txt in {folder_path}, got {paths}")
+    translation = (read_vector(manual_trans_path)
+                   if isinstance(manual_trans_path, (str, os.PathLike))
+                   else np.asarray(manual_trans_path, dtype=float))
+    if translation.shape != (3,) or not np.isfinite(translation).all():
+        raise ValueError('Expected finite initial translation vector')
+    offset = read_vector(lines_center_path) + translation
+    lines = []
+    with open(paths[0], encoding='utf-8') as source:
+        for row_number, row in enumerate(source, 1):
+            fields = row.split()
+            if not fields:
+                continue
+            count = int(fields[0])
+            support_start = 1 + count * 6
+            supports = int(fields[support_start])
+            if count < 1 or supports < 0 or len(fields) != support_start + 1 + supports * 6:
+                raise ValueError(f"Invalid reconstruction row {row_number} in {paths[0]}")
+            cameras = {int(fields[support_start + 1 + i * 6]) for i in range(supports)}
+            geometry = np.asarray(fields[1:support_start], dtype=float).reshape(count, 2, 3)
+            for segment in geometry:
+                if not np.isfinite(segment).all():
+                    raise ValueError(f"Non-finite geometry at row {row_number}")
+                lines.append({'geometry': segment + offset,
+                              'n_img_supports': len(cameras),
+                              'n_line_supports': supports})
+    print(f"Loaded {len(lines)} lines (geometry and support counts only)")
+    return lines
 
 
-def load_your_lines(folder_path, lines_center_path, translation):
-    """
-    加载预测的 3D 线段，并去中心化
-    """
-    raw_lines3d, lines3d_to_lines2d, _ = parse_lines3dpp(folder_path)
+def iter_line_distances(lines, evaluator, sample_step=0.01,
+                        batch_points=DISTANCE_BATCH_POINTS):
+    """Batch exact queries while preserving each line's samples and endpoints."""
+    if sample_step <= 0 or batch_points < 3:
+        raise ValueError("sample_step must be positive and batch_points >= 3")
+    pending, blocks, size = [], [], 0
 
-    # ---> 读取偏移量中心坐标 <---
-    center_offset = read_vector(lines_center_path)
-    translation = np.asarray(translation, dtype=float)
-    if translation.shape != (3,):
-        raise ValueError(f"Expected a 3-vector translation, got {translation}")
-    offset = center_offset + translation
-    
-    formatted_lines = []
-    num_lines = raw_lines3d.shape[0]
-    
-    print(f"Adapting {num_lines} lines for evaluation...")
-    
-    for i in range(num_lines):
-        seg = raw_lines3d[i]
-        geometry = np.array([
-            [seg[0] + offset[0], seg[1] + offset[1], seg[2] + offset[2]],
-            [seg[3] + offset[0], seg[4] + offset[1], seg[5] + offset[2]]
-        ])
-        
-        supports_list = lines3d_to_lines2d.get(i, [])
-        unique_cams = set([item[0] for item in supports_list])
-        
-        formatted_lines.append({
-            'geometry': geometry,
-            'n_img_supports': len(unique_cams),
-            'n_line_supports': len(supports_list)
-        })
-        
-    return formatted_lines
+    def flush():
+        distances = evaluator.distances(np.concatenate(blocks))
+        start = 0
+        for line, length, count in pending:
+            values = distances[start:start + count]
+            yield line, length, values[:-2], values[-2:]
+            start += count
 
-
-def rotation_matrix_xyz(rotation_deg):
-    """Return Rz @ Ry @ Rx for XYZ Euler angles expressed in degrees."""
-    rx, ry, rz = np.deg2rad(np.asarray(rotation_deg, dtype=float))
-    sx, cx = np.sin(rx), np.cos(rx)
-    sy, cy = np.sin(ry), np.cos(ry)
-    sz, cz = np.sin(rz), np.cos(rz)
-    rotation_x = np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]])
-    rotation_y = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
-    rotation_z = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]])
-    return rotation_z @ rotation_y @ rotation_x
+    for line in tqdm(lines, desc='Evaluating lines'):
+        first, last = line['geometry']
+        length = float(np.linalg.norm(last - first))
+        count = 1 if length < 1e-6 else int(np.ceil(length / sample_step)) + 1
+        if size and size + count + 2 > batch_points:
+            yield from flush()
+            pending, blocks, size = [], [], 0
+        if count + 2 > batch_points:
+            # Exceptionally long lines are generated/queried in bounded chunks.
+            chunks = []
+            for start in range(0, count, batch_points):
+                indices = np.arange(start, min(start + batch_points, count))
+                t = indices / max(count - 1, 1)
+                points = first + t[:, None] * (last - first)
+                chunks.append(evaluator.distances(points))
+            endpoint_distances = evaluator.distances([first, last])
+            yield line, length, np.concatenate(chunks), endpoint_distances
+            continue
+        t = np.linspace(0, 1, count)
+        samples = first + t[:, None] * (last - first)
+        blocks.append(np.concatenate([samples, [first, last]]))
+        pending.append((line, length, count + 2))
+        size += count + 2
+    if pending:
+        yield from flush()
 
 
-def transform_lines(lines, translation_delta, scale=1.0, pivot=None,
-                    rotation_deg=None):
-    """Apply the similarity transform used by search_dublin_manual.py."""
-    translation_delta = np.asarray(translation_delta, dtype=float)
-    pivot = np.zeros(3) if pivot is None else np.asarray(pivot, dtype=float)
-    rotation_deg = np.zeros(3) if rotation_deg is None else rotation_deg
-    rotation = rotation_matrix_xyz(rotation_deg)
-    return [
-        {
-            **line,
-            'geometry': (
-                pivot + scale * (line['geometry'] - pivot) @ rotation.T
-                + translation_delta
-            ),
-        }
-        for line in lines
-    ]
-
-
-def flatten_results(metrics, supports, fragmentation, long_line_stats, surface_distance_stats=None):
+def flatten_results(metrics, supports, fragmentation, long_line_stats, surface_distance_stats=None, endpoint_distance_stats=None):
     """Convert the evaluation output into a flat CSV row."""
     row = {
         'average_img_supports': supports[0],
@@ -508,184 +514,102 @@ def flatten_results(metrics, supports, fragmentation, long_line_stats, surface_d
     row.update(dict(zip(long_names, long_line_stats)))
     if surface_distance_stats:
         add_nested('surface_distance', surface_distance_stats)
+    if endpoint_distance_stats:
+        add_nested('endpoint_distance', endpoint_distance_stats)
     return row
 
 
-def append_results_to_csv(csv_path, label, row):
-    """Append one evaluation row, creating the CSV header when needed."""
-    row = {'label': label, **row}
-    fieldnames = list(row)
-    file_exists = os.path.exists(csv_path) and os.path.getsize(csv_path) > 0
-    with open(csv_path, 'a', newline='', encoding='utf-8') as csv_file:
-        writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
-        if not file_exists:
-            writer.writeheader()
-        writer.writerow({
-            key: value.item() if isinstance(value, np.generic) else value
-            for key, value in row.items()
-        })
+
+def roi_line_mask(geometry, mesh_min, mesh_max, inset=50.0):
+    """Both endpoints inside XY inset; preserve the original 1m AABB/Z rule."""
+    geometry = np.asarray(geometry, dtype=float)
+    low, high = np.asarray(mesh_min), np.asarray(mesh_max)
+    if inset < 0 or np.any(low[:2] + inset >= high[:2] - inset):
+        raise ValueError('Invalid or empty XY inset')
+    in_bbox = (np.all(geometry.min(axis=1) <= high + 1, axis=1)
+               & np.all(geometry.max(axis=1) >= low - 1, axis=1))
+    in_xy = np.all((geometry[:, :, :2] >= low[:2] + inset)
+                   & (geometry[:, :, :2] <= high[:2] - inset), axis=(1, 2))
+    return in_bbox & in_xy
 
 
-if __name__ == "__main__":
-    workspace = '/home/rylynn/Pictures/LinesDetection_Workspace/datasets/Dublin_with_down/train_T_315000_233500_finaltry/geo_aligned/'
-    pred_line_names = (
-        'Line3D++_md',
-        'ELSRPP_DeepLSD_ridge_enhance_noisefilter',
-        'ELSRPP_LSD_ridge_enhance_noisefilter',
-        'ELSRPP_md',
-        'ELSRPP_Ours_ridge_enhance_noisefilter',
-        "ELSRPP_Ours_stage10_debug",
-        "ELSRPP_md_without_noisefilter"
+def evaluate(workspace, names, registration_path, mesh, output, sample_step):
+    """Evaluate lines against the mesh, applying registration from the fixed transform."""
+    mesh = workspace / mesh
+    output.mkdir(parents=True, exist_ok=True)
+    registration = read_optimized_registration(registration_path)
+    registration_path = str(registration_path.resolve())
+    center_path = workspace / 'center_coords.txt'
+    initial_translation = registration['initial_translation']
+    evaluator = LineEvaluator(str(mesh))
+    samples, rows, line_lengths = [], [], {}
+    for name in names:
+        # Recover the initial manual translation from the persisted transform,
+        # avoiding changes to manual_translation.txt silently affecting evaluation.
+        lines = load_your_lines(str(workspace / name), center_path, initial_translation)
+        n_loaded = len(lines)
+        lines = transform_lines(lines, registration['translation_delta'], registration['scale'],
+                                registration['pivot'], registration['rotation_deg'])
+        geometry = np.asarray([line['geometry'] for line in lines])
+        mask = roi_line_mask(geometry, evaluator.mesh_min_bound, evaluator.mesh_max_bound)
+        ids = np.flatnonzero(mask)
+        if not len(ids):
+            raise ValueError(f'No lines in the 50m XY ROI: {name}')
+        selected = [lines[i] for i in ids]
+        metrics, supports, endpoint_stats = evaluator.compute_metrics(
+            selected, thresholds_m=[.06, .1, .2, .3, .4, .5, .6, .7, .8, .9, 1.],
+            sample_step=sample_step, long_line_th=10.)
+        distances = evaluator.per_line_endpoint_distances.copy()
+        assert len(distances) == len(ids)
+        np.savez(output / f'{name}_endpoint_errors.npz', line_ids=ids,
+                 geometry_absolute=geometry[ids], endpoint_distances_m=distances)
+        row = {'label': name, 'n_loaded': n_loaded, 'roi_inset_xy_m': 50.,
+               'registration': registration_path, 'mesh': str(mesh),
+               **flatten_results(metrics, supports, evaluator.fragmentation_stats, endpoint_stats,
+                                 evaluator.surface_distance_stats, evaluator.endpoint_distance_stats)}
+        rows.append(row)
+        samples.append((name, distances))
+        line_lengths[name] = np.linalg.norm(geometry[ids, 1] - geometry[ids, 0], axis=1)
+        print(f"\n=== {name}: XY inset 50m, {len(ids)} / {n_loaded} lines ===")
+        for key, value in row.items():
+            print(f'{key}: {value}')
+        (output / f'{name}_metrics.json').write_text(json.dumps(
+            row, indent=2, default=lambda value: value.tolist()) + '\n')
+    with open(output / 'metrics.csv', 'w', newline='') as out:
+        writer = csv.DictWriter(out, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    if __package__:
+        from . import plot_dublin_error_boxplots as plots
+    else:
+        import plot_dublin_error_boxplots as plots
+    region_label = 'XY boundary inset 50 m'
+    plots.plot_error_boxplots(samples, output, region_label=region_label)
+    plots.plot_error_distribution(samples, output, region_label=region_label)
+    plots.plot_error_distribution(samples, output, region_label=region_label, line_lengths=line_lengths)
+    plots.plot_threshold_curves(rows, output, region_label=region_label)
+    metadata = {'registration': registration_path, 'mesh': str(mesh),
+                'roi_inset_xy_m': 50., 'roi_min_xy': (evaluator.mesh_min_bound[:2] + 50).tolist(),
+                'roi_max_xy': (evaluator.mesh_max_bound[:2] - 50).tolist(),
+                'roi_rule': 'Both endpoints inside XY inset; no Z inset; original 1m AABB overlap rule',
+                'sample_step_m': sample_step, 'methods': names,
+                'registration_refitted': False,
+                'coordinate_frame': 'registered_absolute',
+                'center_offset_applied': True}
+    (output / 'evaluation.json').write_text(json.dumps(metadata, indent=2) + '\n')
+    print(f'CSV, per-line endpoints and boxplots saved to {output}')
+
+
+def main():
+    evaluate(
+        workspace=DEFAULT_WORKSPACE,
+        names=PRED_LINE_NAMES,
+        registration_path=DEFAULT_REGISTRATION,
+        mesh='lidar_mesh_1101_level11_filtered.obj',
+        output=DEFAULT_OUTPUT,
+        sample_step=.01,
     )
 
-    # 只需要在这里修改评估对象：
-    # PRED_LINES_PATH = 'all'  # 评估全部五个目录
-    # PRED_LINES_PATH = f'{workspace}Line3D++_md'  # 只评估一个目录
-    PRED_LINES_PATH = f'{workspace}ELSRPP_md_without_noisefilter'
 
-    # all 模式使用子进程重用下面的单路径评估流程。
-    selected_path = os.environ.get(
-        '_EVALUATE_DUBLIN_PRED_LINES_PATH', PRED_LINES_PATH
-    )
-    selected_name = (
-        selected_path if selected_path == 'all'
-        else os.path.basename(os.path.normpath(selected_path))
-    )
-    if selected_name != 'all' and selected_name not in pred_line_names:
-        raise ValueError(
-            f"Unknown PRED_LINES_PATH: {selected_path}. Expected 'all' or one of "
-            f"{pred_line_names}"
-        )
-
-    if selected_name == 'all':
-        for pred_line_name in pred_line_names:
-            print(
-                f"\n{'#' * 80}\nEvaluating {pred_line_name}\n{'#' * 80}",
-                flush=True,
-            )
-            child_env = os.environ.copy()
-            child_env['_EVALUATE_DUBLIN_PRED_LINES_PATH'] = pred_line_name
-            subprocess.run(
-                [sys.executable, os.path.abspath(__file__)],
-                check=True,
-                env=child_env,
-            )
-        sys.exit(0)
-
-    GT_MESH_PATH = f'{workspace}lidar_mesh.obj'
-    PRED_LINES_PATH = (
-        selected_path if os.path.isabs(selected_path)
-        else os.path.join(workspace, selected_name)
-    )
-    LINES_CENTER_PATH = f'{workspace}center_coords.txt'
-    OPTIMIZED_TRANS_PATH = f'{workspace}optimized_translation.txt'
-
-    registration = read_optimized_registration(OPTIMIZED_TRANS_PATH)
-    lines = load_your_lines(
-        PRED_LINES_PATH,
-        LINES_CENTER_PATH,
-        registration['initial_translation'],
-    )
-    lines = transform_lines(
-        lines,
-        registration['translation_delta'],
-        scale=registration['scale'],
-        pivot=registration['pivot'],
-        rotation_deg=registration['rotation_deg'],
-    )
-    print(f"Loaded optimized registration from {OPTIMIZED_TRANS_PATH}")
-    print(f"Optimized translation: {registration['optimized_translation']}")
-    print(f"Optimized scale: {registration['scale']:.9f}")
-    print(f"Optimized XYZ rotation (degrees): {registration['rotation_deg']}")
-
-    evaluator = LineEvaluator(GT_MESH_PATH)
-    
-    # 阈值单位已经是米
-    thresholds = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
-    
-    metrics, supports, long_line_stats = evaluator.compute_metrics(lines, thresholds_m=thresholds, long_line_th=10.0)
-
-    print("\n========= Mesh Evaluation Report =========")
-    # 此处取过滤后的线段数量（通过遍历 metrics 判定，或者 evaluator 可以将过滤后的线段数存为类属性）
-    print(f"Average Image Supports: {supports[0]:.2f}")
-    print(f"Average 2D Line Supports: {supports[1]:.2f}")
-    print(f"Median Image Supports: {supports[2]:.2f}")
-    print(f"Median Line Supports: {supports[3]:.2f}")
-    print(f"Maximum Image Supports: {supports[4]:.2f}")
-    print(f"Maximum Line Supports: {supports[5]:.2f}")
-
-    fragmentation = evaluator.fragmentation_stats
-    p25, p75, p90, p95 = fragmentation['percentiles']
-    print("\n========= Line Fragmentation Statistics =========")
-    print(f"Number of 3D Lines: {fragmentation['num_lines']}")
-    print(f"Total 3D Line Length: {fragmentation['total_length']:.4f} meters")
-    print(f"Average 3D Line Length: {fragmentation['average_length']:.4f} meters")
-    print(f"Median 3D Line Length: {fragmentation['median_length']:.4f} meters")
-    print(f"P25 3D Line Length: {p25:.4f} meters")
-    print(f"P75 3D Line Length: {p75:.4f} meters")
-    print(f"P90 3D Line Length: {p90:.4f} meters")
-    print(f"P95 3D Line Length: {p95:.4f} meters")
-    print(f"Lines > 5m: {fragmentation['long_line_counts'][5]}")
-    print(f"Lines > 10m: {fragmentation['long_line_counts'][10]}")
-    print(f"Lines > 20m: {fragmentation['long_line_counts'][20]}")
-    print(f"Fragmentation Density: {fragmentation['fragmentation_density']:.6f} lines/m")
-    print(f"Lines per 100m: {fragmentation['lines_per_100m']:.4f}")
-    for threshold in (1, 2, 5):
-        short = fragmentation['short_lines'][threshold]
-        print(f"Short Lines (<{threshold}m): {short['count']} ({short['ratio']:.2f}%)")
-    print(f"Length-weighted Average Image Supports: {fragmentation['length_weighted_img_support']:.4f}")
-    print(f"Length-weighted Average 2D Line Supports: {fragmentation['length_weighted_line_support']:.4f}")
-
-    for group_name, group in fragmentation['support_groups'].items():
-        print(f"\nSupport Group [{group_name} images]:")
-        print(f"    Number of Lines: {group['count']}")
-        print(f"    Average Length: {group['average']:.4f} meters")
-        print(f"    Median Length: {group['median']:.4f} meters")
-        print(f"    Total Length: {group['total']:.4f} meters")
-
-    print("\nEndpoint Distance Statistics")
-    print(f"  Average Endpoint Distance: {long_line_stats[4]:.4f} meters")
-    print(f"  Median Endpoint Distance: {long_line_stats[5]:.4f} meters")
-    print(f"  P75 Endpoint Distance: {long_line_stats[7]:.4f} meters")
-    print(f"  P90 Endpoint Distance: {long_line_stats[8]:.4f} meters")
-    print(f"  P95 Endpoint Distance: {long_line_stats[9]:.4f} meters")
-    print(f"  P99 Endpoint Distance: {long_line_stats[10]:.4f} meters")
-    print(f"  Trimmed Mean Endpoint Distance (5%): {long_line_stats[11]:.4f} meters")
-    print(f"  Maximum Endpoint Distance: {long_line_stats[6]:.4f} meters")
-
-    # ---> 新增：打印长线（>10m）的统计数据 <---
-    avg_long_line_dist = long_line_stats[0]
-    num_long_lines = long_line_stats[1]
-    print(f"Long Lines (> 10m) Count: {num_long_lines}")
-    if num_long_lines > 0:
-        print(f"Average Distance to Mesh for Long Lines: {avg_long_line_dist:.4f} meters")
-    
-    print("-" * 30)
-    for th in thresholds:
-        print(f"Threshold {th} m:")
-        print(f"  Mesh-consistent Length: {metrics[th]['Mesh_Consistent_Length_m']:.4f} meters")
-        print(f"  Mesh-consistent Length Ratio: {metrics[th]['Mesh_Consistent_Length_Ratio_percent']:.2f} %")
-        print(f"  Surface-hit Ratio: {metrics[th]['Surface_Hit_Ratio_percent']:.2f} %")
-        print(f"  Line Precision@50%: {metrics[th]['Line_Precision_50_percent']:.2f} %")
-        print(f"  Line Precision@80%: {metrics[th]['Line_Precision_80_percent']:.2f} %")
-        print(f"  Line Precision@95%: {metrics[th]['Line_Precision_95_percent']:.2f} %")
-        print(f"  Support-weighted Recall: {metrics[th]['Support_Weighted_Recall']:.4f}")
-    print("\nRobust Whole-Line Surface Distance Statistics")
-    for key, value in evaluator.surface_distance_stats.items():
-        print(f"  {key}: {value:.4f} meters")
-
-    print("\nLong Line Endpoint Statistics")
-    print(f"  Long Line Average Endpoint Distance: {long_line_stats[2]:.4f} meters")
-    print(f"  Long Line Median Endpoint Distance: {long_line_stats[3]:.4f} meters")
-    print(f"  Long Line P75 Endpoint Distance: {long_line_stats[12]:.4f} meters")
-    print(f"  Long Line P90 Endpoint Distance: {long_line_stats[13]:.4f} meters")
-    print(f"  Long Line P95 Endpoint Distance: {long_line_stats[14]:.4f} meters")
-    print(f"  Long Line P99 Endpoint Distance: {long_line_stats[15]:.4f} meters")
-    print(f"  Trimmed Mean Long Line Endpoint Distance (5%): {long_line_stats[16]:.4f} meters")
-    print("==========================================")
-
-    results_csv_path = os.path.join(workspace, 'evaluation_results_v2.csv')
-    results_row = flatten_results(metrics, supports, fragmentation, long_line_stats, evaluator.surface_distance_stats)
-    result_label = os.path.basename(os.path.normpath(PRED_LINES_PATH))
-    append_results_to_csv(results_csv_path, result_label, results_row)
-    print(f"Evaluation results appended to {results_csv_path}")
+if __name__ == '__main__':
+    main()

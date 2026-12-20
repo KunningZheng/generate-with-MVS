@@ -1,7 +1,7 @@
-"""Evaluate reconstructed 3D line segments against manually labelled ridges."""
+"""Evaluate non-facade GT lines of one large building in raw reconstruction coordinates."""
 
-from array import array
 import csv
+import json
 import math
 from pathlib import Path
 
@@ -13,21 +13,37 @@ import numpy as np
 # ---------------------------------------------------------------------------
 DATASET_DIR = Path(
     "/home/rylynn/Pictures/LinesDetection_Workspace/datasets/"
-    "nanjing_dji_no2"  # Dublin_with_down/train_T_315000_233500_finaltry
+    "Dublin_with_down/train_T_315000_233500_finaltry"
 )
-GT_DIR = DATASET_DIR / "ridge_line"
-GT_CSV_GLOB = "building_ridge_*.csv"
+GT_DIR = DATASET_DIR / "large_building_line_new"
+GT_CSV_GLOB = "large_building_line_new.csv"
 GEO_ALIGNED_DIR = DATASET_DIR / "geo_aligned"
-METHODS = (
+MAIN_METHODS = (
+    "ELSRPP_Ours_stage10_mode5",
     "ELSRPP_md_without_noisefilter",
+    "Line3D++_md",
+    "ELSRPP_DeepLSD_stage10_mode5",
+    "ELSRPP_LSD_stage10_mode5"
 )
+METHODS = (
+    'sup0_s10_5',
+    'sup1_s10_5',
+    'sup2_s10_5',
+    'sup3_s10_5',
+    'sup4_s10_5',
+    'sup5_s10_5',
+    'sup5_s10_3',
+    'sup5_s10_0',
+)
+# GT and predictions use raw local coordinates; no center offset or registration.
+EXCLUDE_VERTICAL_WITHIN_DEG = 5.0
 DISTANCE_THRESHOLD_M = 0.3
 ANGLE_THRESHOLD_DEG = 10.0
 SAMPLE_STEP_M = 0.05
-OUTPUT_CSV = Path(__file__).resolve().parent / "evaluate/ridge_results/ridge_summary_nanjing.csv"
+OUTPUT_CSV = Path(__file__).resolve().parent / "large_building_results/ablation_modes/large_building_summary_dublin.csv"
 BY_BUILDING_CSV = (
     Path(__file__).resolve().parent
-    / "evaluate/ridge_results/ridge_by_building_dublin_elsrpp.csv"
+    / "large_building_results/ablation_modes/large_building_by_building_dublin.csv"
 )
 
 # Limits temporary arrays during exact point-to-segment distance computation.
@@ -36,9 +52,9 @@ SEGMENT_CHUNK_SIZE = 1024
 NEAREST_TIE_ATOL_M2 = 1e-12
 
 
-def read_gt_ridges(path, building_id):
+def read_gt_lines(path, building_id, *, include_vertical=False):
     required = {"id", "name", "x1", "y1", "z1", "x2", "y2", "z2"}
-    ridges = []
+    lines = []
     with path.open("r", encoding="utf-8-sig", newline="") as infile:
         reader = csv.DictReader(infile)
         if reader.fieldnames is None or not required.issubset(reader.fieldnames):
@@ -54,17 +70,21 @@ def read_gt_ridges(path, building_id):
             length = float(np.linalg.norm(end - start))
             if length == 0.0:
                 raise ValueError(f"GT CSV 第 {line_number} 行是零长度线段")
-            ridges.append(
+            delta = end - start
+            tilt = math.degrees(math.atan2(math.hypot(*delta[:2]), abs(delta[2])))
+            if not include_vertical and tilt <= EXCLUDE_VERTICAL_WITHIN_DEG:
+                continue
+            lines.append(
                 {"building_id": building_id, "id": row["id"],
                  "name": row["name"], "start": start, "end": end,
                  "length": length}
             )
-    if not ridges:
-        raise ValueError(f"GT CSV 中没有 ridge: {path}")
-    return ridges
+    if not lines:
+        raise ValueError(f"GT CSV 筛选后没有可评估的标注线: {path}")
+    return lines
 
 
-def read_all_buildings(directory, pattern):
+def read_all_buildings(directory, pattern, *, include_vertical=False):
     paths = list(directory.glob(pattern))
     if not paths:
         raise FileNotFoundError(f"没有找到 GT CSV: {directory / pattern}")
@@ -76,88 +96,61 @@ def read_all_buildings(directory, pattern):
     buildings = []
     seen_ids = set()
     for path in sorted(paths, key=sort_key):
-        building_id = path.stem.removeprefix("building_ridge_")
+        building_id = path.stem
         if building_id in seen_ids:
             raise ValueError(f"重复的 building_id: {building_id}")
         seen_ids.add(building_id)
         buildings.append(
             {"building_id": building_id, "path": path,
-             "ridges": read_gt_ridges(path, building_id)}
+             "lines": read_gt_lines(path, building_id, include_vertical=include_vertical)}
         )
     return buildings
 
 
-def gt_bounds(ridges, padding):
+def gt_bounds(lines, padding):
     points = np.vstack(
-        [point for ridge in ridges for point in (ridge["start"], ridge["end"])]
+        [point for line in lines for point in (line["start"], line["end"])]
     )
     return points.min(axis=0) - padding, points.max(axis=0) + padding
 
 
-def read_candidate_obj_segments(path, building_bounds):
-    """Read OBJ lines, retaining every segment whose AABB meets the GT AABB.
-
-    The filter is exact for the requested threshold: a segment within the
-    threshold of any GT point must overlap at least one padded building box.
-    """
-    vertices = array("d")
+def read_raw_txt_candidates(folder, building_bounds):
+    """Read every Line3D++ segment in the same local frame as the GT CSV."""
+    paths = sorted(folder.glob("Line3D++*.txt"))
+    if len(paths) != 1:
+        raise ValueError(f"Expected exactly one Line3D++ TXT in {folder}, got {paths}")
     starts, ends = [], []
     total_segments = 0
-
-    def vertex(index, line_number):
-        vertex_count = len(vertices) // 3
-        resolved = index - 1 if index > 0 else vertex_count + index
-        if resolved < 0 or resolved >= vertex_count:
-            raise ValueError(
-                f"{path} 第 {line_number} 行引用无效顶点索引 {index}"
-            )
-        offset = 3 * resolved
-        return np.array(vertices[offset:offset + 3], dtype=float)
-
-    with path.open("r", encoding="utf-8", errors="strict") as infile:
-        for line_number, raw_line in enumerate(infile, start=1):
-            parts = raw_line.split()
-            if not parts or parts[0].startswith("#"):
+    with paths[0].open(encoding="utf-8") as source:
+        for row_number, row in enumerate(source, 1):
+            fields = row.split()
+            if not fields:
                 continue
-            if parts[0] == "v":
-                if len(parts) < 4:
-                    raise ValueError(f"{path} 第 {line_number} 行顶点格式无效")
-                try:
-                    coords = tuple(float(value) for value in parts[1:4])
-                except ValueError as exc:
-                    raise ValueError(f"{path} 第 {line_number} 行顶点坐标无效") from exc
-                if not all(math.isfinite(value) for value in coords):
-                    raise ValueError(f"{path} 第 {line_number} 行包含非有限坐标")
-                vertices.extend(coords)
-            elif parts[0] == "l":
-                if len(parts) < 3:
-                    raise ValueError(f"{path} 第 {line_number} 行线段格式无效")
-                try:
-                    indices = [int(token.split("/", 1)[0]) for token in parts[1:]]
-                except ValueError as exc:
-                    raise ValueError(f"{path} 第 {line_number} 行顶点索引无效") from exc
-                for first, second in zip(indices, indices[1:]):
-                    start = vertex(first, line_number)
-                    end = vertex(second, line_number)
-                    total_segments += 1
-                    if np.array_equal(start, end):
-                        raise ValueError(f"{path} 第 {line_number} 行是零长度线段")
-                    segment_max = np.maximum(start, end)
-                    segment_min = np.minimum(start, end)
-                    intersects_building = any(
-                        np.all(segment_max >= bounds_min)
-                        and np.all(segment_min <= bounds_max)
-                        for bounds_min, bounds_max in building_bounds
-                    )
-                    if intersects_building:
-                        starts.append(start)
-                        ends.append(end)
-
+            try:
+                count = int(fields[0])
+                support_start = 1 + count * 6
+                supports = int(fields[support_start])
+                if count < 1 or supports < 0 or len(fields) != support_start + 1 + supports * 6:
+                    raise ValueError("Invalid segment/support count")
+                geometry = np.asarray(fields[1:support_start], dtype=float).reshape(count, 2, 3)
+                if not np.isfinite(geometry).all():
+                    raise ValueError("Non-finite coordinates")
+                if np.any(np.all(geometry[:, 0] == geometry[:, 1], axis=1)):
+                    raise ValueError("Zero-length segment")
+            except (ValueError, IndexError) as exc:
+                raise ValueError(f"{paths[0]} 第 {row_number} 行格式无效") from exc
+            total_segments += count
+            low = geometry.min(axis=1)
+            high = geometry.max(axis=1)
+            mask = np.zeros(count, dtype=bool)
+            for bounds_min, bounds_max in building_bounds:
+                mask |= np.all(high >= bounds_min, axis=1) & np.all(low <= bounds_max, axis=1)
+            starts.extend(geometry[mask, 0])
+            ends.extend(geometry[mask, 1])
     if total_segments == 0:
-        raise ValueError(f"OBJ 中没有线段: {path}")
-    if starts:
-        return np.vstack(starts), np.vstack(ends), total_segments
-    return np.empty((0, 3)), np.empty((0, 3)), total_segments
+        raise ValueError(f"TXT 中没有线段: {paths[0]}")
+    return (np.asarray(starts, dtype=float).reshape(-1, 3),
+            np.asarray(ends, dtype=float).reshape(-1, 3), total_segments, paths[0])
 
 
 def segments_in_bounds(starts, ends, bounds_min, bounds_max):
@@ -169,13 +162,13 @@ def segments_in_bounds(starts, ends, bounds_min, bounds_max):
     return starts[mask], ends[mask]
 
 
-def sample_ridge_midpoints(ridge, step):
-    count = max(1, math.ceil(ridge["length"] / step))
+def sample_line_midpoints(line, step):
+    count = max(1, math.ceil(line["length"] / step))
     fractions = (np.arange(count, dtype=float) + 0.5) / count
-    points = ridge["start"] + fractions[:, None] * (
-        ridge["end"] - ridge["start"]
+    points = line["start"] + fractions[:, None] * (
+        line["end"] - line["start"]
     )
-    return points, ridge["length"] / count
+    return points, line["length"] / count
 
 
 def nearest_distances_and_angles(points, gt_direction, starts, ends):
@@ -219,27 +212,30 @@ def nearest_distances_and_angles(points, gt_direction, starts, ends):
     return np.sqrt(best_distance2), best_angle
 
 
-def evaluate_method(ridges, starts, ends):
+def evaluate_method(lines, starts, ends):
     coverages = []
     covered_lengths = []
     total_samples = 0
     covered_samples = 0
-    for ridge in ridges:
-        points, interval_length = sample_ridge_midpoints(ridge, SAMPLE_STEP_M)
-        gt_direction = (ridge["end"] - ridge["start"]) / ridge["length"]
+    for line in lines:
+        points, interval_length = sample_line_midpoints(line, SAMPLE_STEP_M)
+        gt_direction = (line["end"] - line["start"]) / line["length"]
+        # A segment outside this padded box cannot cover any sample.
+        bounds = gt_bounds([line], DISTANCE_THRESHOLD_M + 1e-6)
+        candidates = segments_in_bounds(starts, ends, *bounds)
         distances, angles = nearest_distances_and_angles(
-            points, gt_direction, starts, ends
+            points, gt_direction, *candidates
         )
         covered = (distances <= DISTANCE_THRESHOLD_M) & (
             angles <= ANGLE_THRESHOLD_DEG
         )
         covered_length = float(covered.sum() * interval_length)
         covered_lengths.append(covered_length)
-        coverages.append(covered_length / ridge["length"])
+        coverages.append(covered_length / line["length"])
         total_samples += len(points)
         covered_samples += int(covered.sum())
 
-    lengths = np.array([ridge["length"] for ridge in ridges])
+    lengths = np.array([line["length"] for line in lines])
     coverage_array = np.array(coverages)
     total_length = float(lengths.sum())
     covered_length = float(np.sum(covered_lengths))
@@ -247,8 +243,8 @@ def evaluate_method(ridges, starts, ends):
         "total_gt_length_m": total_length,
         "covered_gt_length_m": covered_length,
         "length_recall_percent": 100.0 * covered_length / total_length,
-        "mean_ridge_coverage_percent": 100.0 * float(coverage_array.mean()),
-        "median_ridge_coverage_percent": 100.0 * float(np.median(coverage_array)),
+        "mean_line_coverage_percent": 100.0 * float(coverage_array.mean()),
+        "median_line_coverage_percent": 100.0 * float(np.median(coverage_array)),
         "rc50_percent": 100.0 * float(np.mean(coverage_array >= 0.50)),
         "rc80_percent": 100.0 * float(np.mean(coverage_array >= 0.80)),
         "rc95_percent": 100.0 * float(np.mean(coverage_array >= 0.95)),
@@ -270,7 +266,7 @@ def write_csv(path, rows):
 
 
 def print_summary(rows):
-    print("\nRidge evaluation (percent)")
+    print("\nWhole-building line evaluation (percent)")
     print(
         f"{'Method':42s} {'Recall':>8s} {'Mean':>8s} {'Median':>8s} "
         f"{'RC50':>8s} {'RC80':>8s} {'RC95':>8s}"
@@ -279,33 +275,40 @@ def print_summary(rows):
         print(
             f"{row['method']:42s} "
             f"{row['overall_length_recall_percent']:8.2f} "
-            f"{row['mean_ridge_coverage_percent']:8.2f} "
-            f"{row['median_ridge_coverage_percent']:8.2f} "
+            f"{row['mean_line_coverage_percent']:8.2f} "
+            f"{row['median_line_coverage_percent']:8.2f} "
             f"{row['rc50_percent']:8.2f} {row['rc80_percent']:8.2f} "
             f"{row['rc95_percent']:8.2f}"
         )
 
 
-def main():
+def main(*, include_vertical=False):
     if DISTANCE_THRESHOLD_M <= 0 or SAMPLE_STEP_M <= 0:
         raise ValueError("距离阈值和采样步长必须大于 0")
     if not 0 <= ANGLE_THRESHOLD_DEG <= 90:
         raise ValueError("无向夹角阈值必须在 [0, 90] 度内")
 
-    buildings = read_all_buildings(GT_DIR, GT_CSV_GLOB)
-    all_ridges = [ridge for building in buildings for ridge in building["ridges"]]
+    buildings = read_all_buildings(GT_DIR, GT_CSV_GLOB, include_vertical=include_vertical)
+    all_lines = [line for building in buildings for line in building["lines"]]
     building_bounds = [
-        gt_bounds(building["ridges"], DISTANCE_THRESHOLD_M)
+        gt_bounds(building["lines"], DISTANCE_THRESHOLD_M)
         for building in buildings
     ]
     rows = []
     building_rows = []
+    input_sources = {}
     for method in METHODS:
-        obj_path = GEO_ALIGNED_DIR / method / "lines_absolute.obj"
         print(f"Evaluating {method} ...", flush=True)
-        starts, ends, total_segments = read_candidate_obj_segments(
-            obj_path, building_bounds
+        starts, ends, total_segments, source_path = read_raw_txt_candidates(
+            GEO_ALIGNED_DIR / method, building_bounds
         )
+        input_sources[method] = {
+            "source": str(source_path), "format": "Line3D++ TXT",
+            "coordinate_frame": "raw_reconstruction",
+            "center_offset_applied": False, "registration": None,
+            "exclude_vertical_within_deg": None if include_vertical else EXCLUDE_VERTICAL_WITHIN_DEG,
+            "gt_csv": [str(building["path"]) for building in buildings],
+        }
         method_building_metrics = []
         all_coverages = []
         for building, (bounds_min, bounds_max) in zip(buildings, building_bounds):
@@ -313,7 +316,7 @@ def main():
                 starts, ends, bounds_min, bounds_max
             )
             metrics, coverages = evaluate_method(
-                building["ridges"], building_starts, building_ends
+                building["lines"], building_starts, building_ends
             )
             method_building_metrics.append(metrics)
             all_coverages.append(coverages)
@@ -325,7 +328,7 @@ def main():
                     "distance_threshold_m": DISTANCE_THRESHOLD_M,
                     "angle_threshold_deg": ANGLE_THRESHOLD_DEG,
                     "sample_step_m": SAMPLE_STEP_M,
-                    "gt_ridge_count": len(building["ridges"]),
+                    "gt_line_count": len(building["lines"]),
                     "candidate_segment_count": len(building_starts),
                     **metrics,
                 }
@@ -348,7 +351,7 @@ def main():
                 "angle_threshold_deg": ANGLE_THRESHOLD_DEG,
                 "sample_step_m": SAMPLE_STEP_M,
                 "building_count": len(buildings),
-                "gt_ridge_count": len(all_ridges),
+                "gt_line_count": len(all_lines),
                 "reconstructed_segment_count": total_segments,
                 "candidate_segment_count": len(starts),
                 "total_gt_length_m": total_gt_length,
@@ -360,10 +363,10 @@ def main():
                 "median_building_recall_percent": float(
                     np.median(building_recalls)
                 ),
-                "mean_ridge_coverage_percent": 100.0 * float(
+                "mean_line_coverage_percent": 100.0 * float(
                     coverage_array.mean()
                 ),
-                "median_ridge_coverage_percent": 100.0 * float(
+                "median_line_coverage_percent": 100.0 * float(
                     np.median(coverage_array)
                 ),
                 "rc50_percent": 100.0 * float(np.mean(coverage_array >= 0.50)),
@@ -382,12 +385,35 @@ def main():
             f"  {total_segments:,} segments; {len(starts):,} exact-search candidates"
         )
 
-    write_csv(OUTPUT_CSV, rows)
-    write_csv(BY_BUILDING_CSV, building_rows)
+    def result_path(path):
+        if not include_vertical:
+            return path
+        root = Path(__file__).resolve().parent / "large_building_results"
+        return root / GT_DIR.name / path.relative_to(root)
+
+    summary = result_path(OUTPUT_CSV)
+    detail = result_path(BY_BUILDING_CSV)
+    write_csv(summary, rows)
+    write_csv(detail, building_rows)
+    summary.with_suffix(".inputs.json").write_text(
+        json.dumps(input_sources, indent=2) + "\n", encoding="utf-8"
+    )
     print_summary(rows)
-    print(f"\nSaved: {OUTPUT_CSV}")
-    print(f"Saved: {BY_BUILDING_CSV}")
+    print(f"\nSaved: {summary}")
+    print(f"Saved: {detail}")
 
 
 if __name__ == "__main__":
-    main()
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--main", action="store_true",
+                        help="Evaluate the main comparison instead of ablation modes.")
+    parser.add_argument("--include-vertical", action="store_true",
+                        help="Evaluate all GT lines in a separate dataset subdirectory.")
+    args = parser.parse_args()
+    if args.main:
+        METHODS = MAIN_METHODS
+        OUTPUT_CSV = OUTPUT_CSV.parents[1] / OUTPUT_CSV.name
+        BY_BUILDING_CSV = BY_BUILDING_CSV.parents[1] / BY_BUILDING_CSV.name
+    main(include_vertical=args.include_vertical)

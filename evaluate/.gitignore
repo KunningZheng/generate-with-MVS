@@ -1,0 +1,6 @@
+__pycache__/
+tests/__pycache__/
+results/
+ridge_results/
+large_building_results/
+parameter_analysis/
